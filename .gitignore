@@ -1,0 +1,15 @@
+# 构建产物与编辑器临时文件
+cmake-build-debug/
+cmake-build-release/
+cmake-build-*/
+out/
+.idea/
+.vs/
+*.exe
+*.obj
+*.pdb
+*.ilk
+
+# 系统文件
+Thumbs.db
+.DS_Store

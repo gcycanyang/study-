@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缓存与分块 · 动画讲解</title>
+<style>
+  :root{
+    --bg:#0f1218; --panel:#171c26; --line:#2a3140; --text:#e8ecf3;
+    --dim:#93a0b4; --green:#35d07f; --red:#ff5f6d; --blue:#4aa8ff; --amber:#ffc44d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1b2230,#0f1218 60%);
+       color:var(--text);font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+       padding:28px 20px 60px;}
+  h1{font-size:22px;margin:0 0 6px}
+  .sub{color:var(--dim);font-size:13px;margin-bottom:22px}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+  .tab{padding:9px 16px;border-radius:10px;border:1px solid var(--line);background:#141a24;
+       color:var(--dim);cursor:pointer;font-size:14px;transition:.2s}
+  .tab.on{border-color:var(--blue);color:#fff;background:#16233a;box-shadow:0 0 0 3px rgba(74,168,255,.12)}
+  section{display:none}
+  section.on{display:block;animation:fade .35s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+  .card h2{font-size:16px;margin:0 0 12px;font-weight:600}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:10px 0}
+  button{background:#1d2637;color:var(--text);border:1px solid var(--line);border-radius:9px;
+         padding:9px 14px;font-size:13px;cursor:pointer;transition:.2s}
+  button:hover{border-color:#3d4a63;transform:translateY(-1px)}
+  button.act{background:#16233a;border-color:var(--blue);color:#fff}
+  .cells{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0}
+  .cell{width:46px;height:56px;border-radius:8px;border:1px solid var(--line);background:#121822;
+        display:flex;align-items:center;justify-content:center;font-size:13px;color:#54617a;
+        transition:background .18s, border-color .18s, color .18s, transform .18s}
+  .cell.used{background:rgba(53,208,127,.16);border-color:var(--green);color:#eafff3;transform:translateY(-4px)}
+  .cell.waste{background:rgba(255,95,109,.14);border-color:var(--red);color:#ffd9dd}
+  .cell.fly{background:rgba(74,168,255,.18);border-color:var(--blue);color:#e6f2ff}
+  .note{font-size:14px;line-height:1.75;color:#c7d0de}
+  .note b{color:#fff}
+  .kpi{display:flex;gap:22px;flex-wrap:wrap;margin-top:12px;font-size:14px}
+  .kpi div{color:var(--dim)}
+  .kpi span{color:#fff;font-size:18px;font-weight:700;margin-left:6px}
+  .slots{display:flex;gap:10px;margin:16px 0}
+  .slot{width:62px;height:62px;border-radius:10px;border:1px dashed #39445a;background:#111721;
+        display:flex;align-items:center;justify-content:center;font-size:12px;color:#4d5a72;
+        transition:.25s}
+  .slot.mine{background:rgba(74,168,255,.18);border:1px solid var(--blue);color:#dbeaff}
+  .slot.evict{background:rgba(255,95,109,.2);border:1px solid var(--red);color:#ffe1e4;transform:scale(.92)}
+  .ladder{display:flex;align-items:flex-end;gap:26px;height:230px;margin:18px 0 6px;padding-left:6px}
+  .bar{width:86px;border-radius:8px 8px 0 0;background:linear-gradient(180deg,#4aa8ff,#2b6fb4);
+       height:0;transition:height .8s cubic-bezier(.3,1.2,.5,1);position:relative}
+  .bar small{position:absolute;top:-24px;left:0;right:0;text-align:center;font-size:12px;color:#c7d0de}
+  .lbar{display:flex;gap:26px}
+  .lbar div{width:86px;text-align:center;font-size:12px;color:var(--dim);line-height:1.5}
+  .tip{border-left:3px solid var(--amber);padding:10px 14px;background:rgba(255,196,77,.07);
+       border-radius:0 8px 8px 0;font-size:13px;line-height:1.7;color:#ffe7b5;margin-top:14px}
+  .foot{color:#5f6d85;font-size:12px;margin-top:26px;line-height:1.8}
+</style>
+</head>
+<body>
+
+<h1>缓存与分块 · 三段动画</h1>
+<div class="sub">点标签切换，每段都有「播放」按钮。看完你只需要记住：一盒 64 字节、桌子有多大、你要的东西连不连。</div>
+
+<div class="tabs">
+  <div class="tab on" data-t="s1">① 一盒 64 字节，怎么算「用掉几成」</div>
+  <div class="tab" data-t="s2">② 桌面放不下，就会「踢人」</div>
+  <div class="tab" data-t="s3">③ 速度阶梯：分块到底做了什么</div>
+</div>
+
+<!-- ===== 场景 1 ===== -->
+<section id="s1" class="on">
+  <div class="card">
+    <h2>内存只按「一条 64 字节」卖给你</h2>
+    <div class="cells" id="lineCells"></div>
+    <div class="row">
+      <button id="btnA" class="act">播放：我一次要 64 字节（连续读 16 个 int）</button>
+      <button id="btnB">播放：我一次只要 4 字节（跳 64 字节读）</button>
+    </div>
+    <div class="kpi">
+      <div>内存搬进来<span id="k1">—</span></div>
+      <div>你真正用到<span id="k2">—</span></div>
+      <div>有用率<span id="k3">—</span></div>
+    </div>
+    <div class="note" id="n1" style="margin-top:14px">点上面的按钮开始。</div>
+    <div class="tip">这就是全部秘密：<b>搬运单位是 64 字节，你的需求宽度决定这一盒被用掉几成。</b>要 4 字节 → 用 1/16；要 64 字节 → 用满。</div>
+  </div>
+</section>
+
+<!-- ===== 场景 2 ===== -->
+<section id="s2">
+  <div class="card">
+    <h2>「能装下」不等于「装得下」：桌面只有 8 个位置</h2>
+    <div class="note">下面这条代表 L1 里的 <b>一组</b>：一共 <b>8 个位置</b>（32KB 的 L1 = 64 组 × 每组 8 个位置）。
+      你处理一个方块时，需要的行会按地址落进这一组。</div>
+    <div class="slots" id="slots"></div>
+    <div class="row">
+      <button id="b32" class="act">块边长 32</button>
+      <button id="b64">块边长 64</button>
+      <button id="b128">块边长 128</button>
+    </div>
+    <div class="kpi">
+      <div>块内工作集<span id="w1">—</span></div>
+      <div>这一组要几条<span id="w2">—</span></div>
+      <div>用掉本组几成<span id="w3">—</span></div>
+      <div>实测单价<span id="w4">—</span></div>
+    </div>
+    <div class="note" id="n2" style="margin-top:14px">点一个块边长看看。</div>
+    <div class="tip">块越大，同一盒在块内被用得越多（好事）；但块内工作集一旦<b>顶满一组</b>，再多就必然互相踢，搬进来还没用完就被挤走，复用归零、退回上一层缓存。</div>
+  </div>
+</section>
+
+<!-- ===== 场景 3 ===== -->
+<section id="s3">
+  <div class="card">
+    <h2>你亲手测出来的四级台阶</h2>
+    <div class="ladder" id="ladder">
+      <div class="bar" data-h="22"  data-l="L1 · 块 32"><small>L1</small></div>
+      <div class="bar" data-h="65"  data-l="L2 · 块 128"><small>L2</small></div>
+      <div class="bar" data-h="79"  data-l="L3 · 块 256"><small>L3</small></div>
+      <div class="bar" data-h="150" data-l="内存 · 朴素转置"><small>内存</small></div>
+    </div>
+    <div class="lbar">
+      <div>1.18 ns<br>L1 命中</div>
+      <div>3.52 ns<br>退到 L2</div>
+      <div>4.28 ns<br>退到 L3</div>
+      <div>8.06 ns<br>每次都跑内存</div>
+    </div>
+    <div class="row" style="margin-top:22px">
+      <button id="bs3" class="act">播放阶梯</button>
+    </div>
+    <div class="tip">分块的全部作用：<b>把同一份数据从「内存层」搬到「L1 层」</b>。单价 8.06 → 1.18，差 6.8 倍，这就是你测到的 9.57 倍加速的来源。</div>
+  </div>
+  <div class="card">
+    <h2>三句话收口</h2>
+    <div class="note">
+      1. <b>盒子</b>：内存按 64 字节一条卖，你只要 4 字节也给你一整条。<br>
+      2. <b>桌子</b>：缓存能摆多少条，决定这条能不能被「用第二次」。<br>
+      3. <b>宽度</b>：你要的东西越连成一片，一条越容易被用满；但你的工作集不要顶满桌子。
+    </div>
+  </div>
+</section>
+
+<div class="foot">数据来自本机实测（Release 构建）：连续读 0.253 ns/element、按列 5.34 ns、朴素转置 8.06 ns、块 32 为 1.18 ns、块 128 为 3.52 ns、块 256 为 4.28 ns。<br>同一档位在不同次运行间会波动 20~40%，看趋势，别背绝对值。</div>
+
+<script>
+/* ---------- 标签切换 ---------- */
+document.querySelectorAll('.tab').forEach(t=>{
+  t.onclick=()=>{
+    document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
+    document.querySelectorAll('section').forEach(x=>x.classList.remove('on'));
+    t.classList.add('on');
+    document.getElementById(t.dataset.t).classList.add('on');
+  };
+});
+
+/* ---------- 场景 1 ---------- */
+const lineCells=document.getElementById('lineCells');
+const cellEls=[];
+for(let i=0;i<16;i++){
+  const d=document.createElement('div');
+  d.className='cell'; d.textContent=i;
+  lineCells.appendChild(d); cellEls.push(d);
+}
+const k1=document.getElementById('k1'),k2=document.getElementById('k2'),k3=document.getElementById('k3'),
+      n1=document.getElementById('n1');
+let timer1=null;
+function reset1(){
+  clearInterval(timer1); timer1=null;
+  cellEls.forEach(c=>c.className='cell');
+  k1.textContent='—';k2.textContent='—';k3.textContent='—';
+}
+function playFull(){
+  reset1();
+  n1.innerHTML='你要的是这一整条：<b>连续读 16 个 int（64 字节）</b>。看它们被逐个涂绿。';
+  k1.textContent='64 B';
+  let i=0;
+  timer1=setInterval(()=>{
+    if(i>=16){clearInterval(timer1);timer1=null;
+      k2.textContent='64 B';k3.textContent='100%';
+      n1.innerHTML='一条 64 字节的盒子，<b>每一个字节都被用上了</b>。你为 64 字节付的钱，摊到 16 个元素上，所以平均每个元素只要一次搬运费 ÷ 16。';
+      return;}
+    cellEls[i].classList.add('used'); i++;
+    k2.textContent=(i*4)+' B';
+    k3.textContent=Math.round(i/16*100)+'%';
+  },120);
+}
+function playOne(){
+  reset1();
+  n1.innerHTML='你要的只是<b>1 个 int（4 字节）</b>，但因为跨了 64 字节，每次都要付一整条盒子的钱。';
+  cellEls[0].classList.add('used');
+  k1.textContent='64 B';k2.textContent='4 B';k3.textContent='6.25%';
+  let i=1;
+  timer1=setInterval(()=>{
+    if(i>=16){clearInterval(timer1);timer1=null;
+      n1.innerHTML='搬进来 64 字节，只用到 4 字节，<b>另外 15 个（红色）全被扔掉</b>。这些红色格子本来可以免费服务 15 次，你却每次重新买一条新的。';
+      return;}
+    cellEls[i].classList.add('waste'); i++;
+  },110);
+}
+document.getElementById('btnA').onclick=function(){setBtn(this);playFull();};
+document.getElementById('btnB').onclick=function(){setBtn(this);playOne();};
+function setBtn(b){
+  document.querySelectorAll('#s1 button').forEach(x=>x.classList.remove('act'));
+  b.classList.add('act');
+}
+
+/* ---------- 场景 2 ---------- */
+const slotsEl=document.getElementById('slots');
+for(let i=0;i<8;i++){
+  const d=document.createElement('div');
+  d.className='slot'; d.textContent='空位';
+  slotsEl.appendChild(d);
+}
+const w1=document.getElementById('w1'),w2=document.getElementById('w2'),
+      w3=document.getElementById('w3'),w4=document.getElementById('w4'),
+      n2=document.getElementById('n2');
+let timer2=null;
+const slotEls=[...slotsEl.children];
+
+function clearSlots(){
+  clearInterval(timer2); timer2=null;
+  slotEls.forEach(s=>{s.className='slot'; s.textContent='空位';});
+}
+function runBlock(B,perSet,wsText,nsText,desc){
+  clearSlots();
+  w1.textContent=wsText; w2.textContent=perSet+' 条'; w4.textContent=nsText;
+  n2.innerHTML=desc;
+
+  if(perSet<=8){
+    // 逐个占位
+    let i=0;
+    timer2=setInterval(()=>{
+      if(i>=perSet){clearInterval(timer2);timer2=null;
+        w3.textContent=Math.round(perSet/8*100)+'%';
+        if(perSet===8){
+          n2.innerHTML=desc+'<br><b style="color:#ff9aa4">8 个位置刚好占满 —— 这就是「略亏」的起点：一个余量都没有。</b>';
+        }else{
+          n2.innerHTML=desc+'<br><b style="color:#35d07f">还剩 '+(8-perSet)+' 个空位，别的数据挤进来也不会把你踢掉。</b>';
+        }
+        return;}
+      slotEls[i].classList.add('mine'); slotEls[i].textContent='你的';
+      i++;
+      w3.textContent=Math.round(i/8*100)+'%';
+    },160);
+  }else{
+    // 超容量：先填满，再反复踢出
+    let i=0;
+    timer2=setInterval(()=>{
+      if(i<8){
+        slotEls[i].classList.add('mine'); slotEls[i].textContent='你的'; i++;
+        w3.textContent=Math.round(i/8*100)+'%';
+      }else{
+        clearInterval(timer2); timer2=null;
+        evictLoop(desc);
+      }
+    },140);
+  }
+}
+function evictLoop(desc){
+  let k=0;
+  timer2=setInterval(()=>{
+    const idx=k%8;
+    slotEls.forEach(s=>{ if(s.classList.contains('evict')) s.className='slot mine'; });
+    slotEls[idx].className='slot evict';
+    slotEls[idx].textContent='被踢出';
+    k++;
+    if(k>=12){
+      clearInterval(timer2); timer2=null;
+      w3.textContent='100%（且反复被踢）';
+      n2.innerHTML=desc+'<br><b style="color:#ff9aa4">每组的 8 个位置永远不够 —— 你搬进来的行还没被用完，就为了放新行被挤出去了。复用归零，只能退回上一层（L2）。</b>';
+    }
+  },240);
+}
+function setBtn2(b){
+  document.querySelectorAll('#s2 button').forEach(x=>x.classList.remove('act'));
+  b.classList.add('act');
+}
+document.getElementById('b32').onclick=function(){
+  setBtn2(this);
+  runBlock(32,2,'8 KB（2 条/组）','1.18 ns',
+    '<b>块 32×32</b>：工作集 = 2 × 32² × 4 = 8 KB，只占 L1 的 25%。每组只要 2 条，8 个位置里用 2 个 → 复用 16 次，稳定命中。');
+};
+document.getElementById('b64').onclick=function(){
+  setBtn2(this);
+  runBlock(64,8,'32 KB（8 条/组）','1.28 ns',
+    '<b>块 64×64</b>：工作集 = 32 KB，正好等于整个 L1。每组要 8 条，8 个位置刚好全占 → 没有任何余量。');
+};
+document.getElementById('b128').onclick=function(){
+  setBtn2(this);
+  runBlock(128,32,'128 KB（32 条/组）','3.52 ns',
+    '<b>块 128×128</b>：工作集 = 128 KB，是 L1 的 4 倍。每组需要 32 条，但只有 8 个位置 → 必然反复互踢。');
+};
+
+/* ---------- 场景 3 ---------- */
+document.getElementById('bs3').onclick=function(){
+  const bars=[...document.querySelectorAll('.bar')];
+  bars.forEach((b,i)=>{
+    b.style.height='0px';
+    setTimeout(()=>{ b.style.height=b.dataset.h+'px'; },i*280);
+  });
+};
+</script>
+</body>
+</html>
