@@ -19,16 +19,20 @@
 #include <vector>
 
 int main() {
-    const std::size_t sizes_kb[] = {8, 64, 512, 8192, 65536};   // 8KB / 64KB / 512KB / 8MB / 64MB
-    const char* labels[] = {"8 KB", "64 KB", "512 KB", "8 MB", "64 MB"};
+    // 采样点按"层级边界"放：L1 = 48KB，L2 ≈ 1.25MB，L3 ≈ 24MB，再往上就是内存
+    const std::size_t sizes_kb[] = {8, 32, 48, 64, 256, 1024, 8192, 65536};
+    const char* labels[] = {"8 KB", "32 KB", "48 KB", "64 KB", "256 KB", "1 MB", "8 MB", "64 MB"};
     const std::size_t HOPS = 2000000;   // 跳 200 万步
 
-    std::cout << "pointer chasing: p = buf[p]  (each hop depends on the previous load)\n\n";
+    std::cout << "pointer chasing: p = buf[p]  (each hop depends on the previous load)\n";
+    std::cout << "L1D = 48 KB,  L2 ~ 1.25 MB,  so 48 -> 64 KB and 1 -> 8 MB are the two stairs\n\n";
     std::cout << std::left << std::setw(12) << "chunk"
               << std::setw(14) << "time(ms)"
               << "ns/hop" << "\n";
 
-    for (std::size_t s = 0; s < 5; ++s) {
+    std::uint64_t sink = 0;   // 放在循环外，最后统一输出，防止编译器把追逐链优化掉
+
+    for (std::size_t s = 0; s < sizeof(sizes_kb) / sizeof(sizes_kb[0]); ++s) {
         const std::size_t kb = sizes_kb[s];
         const std::size_t elems = kb * 1024 / sizeof(int);
 
@@ -44,7 +48,6 @@ int main() {
         }
 
         double best_ms = std::numeric_limits<double>::max();
-        std::uint64_t sink = 0;
 
         for (int round = 0; round < 3; ++round) {
             std::size_t p = idx[0];
@@ -66,6 +69,7 @@ int main() {
     }
 
     std::cout << "\n(sink = " << sink << ")\n";
-    std::cout << "\nns/hop 就是一次真实的内存往返延迟：L1 约 1~2 ns，内存约 60~100 ns。\n";
+    std::cout << "\nns/hop is one real round trip. Expect L1 ~1-2 ns, L2 ~5-15 ns, DRAM ~60-100 ns.\n";
+    std::cout << "If a size shows far less, the chain may have been collapsed by the compiler.\n";
     return 0;
 }

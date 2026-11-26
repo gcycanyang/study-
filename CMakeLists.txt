@@ -13,3 +13,10 @@ add_executable(caserv cache_conflict.cpp)
 add_executable(cache_conflict2 cache_conflict2.cpp)
 
 add_executable(latency_chase latency_chase.cpp)
+
+add_executable(matmul_block matmul_block.cpp)
+add_executable(matmul_sweep matmul_sweep.cpp)
+add_executable(matmul_fp matmul_fp.cpp)
+add_executable(bw_threads bandwidth_threads.cpp)
+add_executable(false_sharing false_sharing.cpp)
+add_executable(mm_threads matmul_parallel.cpp)

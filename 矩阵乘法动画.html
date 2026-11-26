@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>矩阵乘法 · 三种循环顺序的访问方式</title>
+<style>
+  :root{
+    --bg:#0f1218;--panel:#171c26;--line:#2a3140;--text:#e8ecf3;--dim:#93a0b4;
+    --a:#35d07f;--b:#4aa8ff;--c:#ffc44d;--bad:#ff5f6d;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:26px 20px 60px;background:radial-gradient(1200px 600px at 20% -10%,#1b2230,#0f1218 60%);
+       color:var(--text);font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  h1{font-size:22px;margin:0 0 6px}
+  .sub{color:var(--dim);font-size:13px;margin-bottom:20px;line-height:1.7}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:18px}
+  .tab{padding:9px 16px;border-radius:10px;border:1px solid var(--line);background:#141a24;color:var(--dim);
+       cursor:pointer;font-size:14px;transition:.2s}
+  .tab.on{border-color:var(--b);color:#fff;background:#16233a;box-shadow:0 0 0 3px rgba(74,168,255,.12)}
+  section{display:none}
+  section.on{display:block;animation:fade .3s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin-bottom:14px}
+  .card h2{font-size:16px;margin:0 0 10px}
+  .stage{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start}
+  .mat{text-align:center}
+  .mat .tag{font-size:13px;margin-bottom:6px;letter-spacing:.5px}
+  .grid{display:grid;grid-template-columns:repeat(16,18px);gap:2px}
+  .cell{width:18px;height:18px;border-radius:3px;background:#121822;border:1px solid #222a38;transition:.12s}
+  .cell.ga{background:#15261d;border-color:#1f3a2c}
+  .cell.gb{background:#141f2c;border-color:#1e3a52}
+  .cell.gc{background:#241f14;border-color:#4a3a1d}
+  .hlA{background:var(--a)!important;border-color:var(--a)!important;box-shadow:0 0 10px rgba(53,208,127,.7);transform:scale(1.08)}
+  .hlB{background:var(--b)!important;border-color:var(--b)!important;box-shadow:0 0 10px rgba(74,168,255,.7);transform:scale(1.08)}
+  .hlC{background:var(--c)!important;border-color:var(--c)!important;box-shadow:0 0 10px rgba(255,196,77,.7);transform:scale(1.08)}
+  .bad{background:rgba(255,95,109,.85)!important;border-color:var(--bad)!important}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+  button{background:#1d2637;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:9px 14px;
+         font-size:13px;cursor:pointer;transition:.2s}
+  button:hover{border-color:#3d4a63;transform:translateY(-1px)}
+  button.act{background:#16233a;border-color:var(--b);color:#fff}
+  .kpi{display:flex;gap:20px;flex-wrap:wrap;margin-top:6px;font-size:13px;color:var(--dim)}
+  .kpi b{color:#fff;font-size:15px;margin-left:5px}
+  .note{font-size:14px;line-height:1.8;color:#c7d0de;min-height:52px}
+  .note strong{color:#fff}
+  .ledger{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:8px}
+  .lg{background:#111722;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.6;color:var(--dim)}
+  .lg b{display:block;color:#fff;font-size:13px;margin-bottom:4px}
+  .tip{border-left:3px solid var(--c);padding:9px 13px;background:rgba(255,196,77,.07);border-radius:0 8px 8px 0;
+       font-size:13px;line-height:1.7;color:#ffe7b5}
+</style>
+</head>
+<body>
+
+<h1>矩阵乘法：三种循环顺序，谁在等内存</h1>
+<div class="sub">
+  C[i][j] = Σ<sub>k</sub> A[i][k] × B[k][j]。三格里只有<b>最内层那一层循环</b>在变，其余完全一样。<br>
+  每个小方块代表 1 个元素（A/B/C 都是 16×16 的示意），高亮的是"此刻正在读/写的格子"。
+</div>
+
+<div class="tabs">
+  <div class="tab on" data-t="s1">① i-j-k：B 按列读</div>
+  <div class="tab" data-t="s2">② i-k-j：全部按行读</div>
+  <div class="tab" data-t="s3">③ blocked 64：三块同时驻留</div>
+</div>
+
+<!-- ============ 场景 1 ============ -->
+<section id="s1" class="on">
+  <div class="card">
+    <h2>最内层是 k：A 顺着一行走，B 顺着一列跳</h2>
+    <div class="stage">
+      <div class="mat"><div class="tag" style="color:var(--a)">A（按行读，步长 +4 字节）</div><div class="grid" id="g1a"></div></div>
+      <div class="mat"><div class="tag" style="color:var(--b)">B（按列读，步长 +4096 字节）</div><div class="grid" id="g1b"></div></div>
+      <div class="mat"><div class="tag" style="color:var(--c)">C（一格一格写）</div><div class="grid" id="g1c"></div></div>
+    </div>
+    <div class="row"><button id="p1" class="act">播放</button><button id="r1">重播</button></div>
+    <div class="kpi">B 的读取次数<b id="k1n">0</b>　这次读取浪费的字节比例<b>15/16</b>　当前 C[i][j]<b id="k1c">—</b></div>
+    <div class="note" id="n1">点播放：看红点怎么在 B 上"往下跳"。</div>
+    <div class="ledger">
+      <div class="lg"><b>读 A</b>连续，一条 64B 装满 16 个元素</div>
+      <div class="lg"><b>读 B</b>每次跳 4096 字节 → 一条 64B 只用 4 字节</div>
+      <div class="lg"><b>复用</b>A 的每个元素被用 1024 次，但每次都要重新搬？不——A 行在缓存里，B 列不在</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 场景 2 ============ -->
+<section id="s2">
+  <div class="card">
+    <h2>最内层是 j：A 的一个值只读一次，B 和 C 都顺着行走</h2>
+    <div class="stage">
+      <div class="mat"><div class="tag" style="color:var(--a)">A（外层 k 读一次，提出变量 a）</div><div class="grid" id="g2a"></div></div>
+      <div class="mat"><div class="tag" style="color:var(--b)">B（按行读，连续）</div><div class="grid" id="g2b"></div></div>
+      <div class="mat"><div class="tag" style="color:var(--c)">C（一整行留在缓存里反复加）</div><div class="grid" id="g2c"></div></div>
+    </div>
+    <div class="row"><button id="p2" class="act">播放</button><button id="r2">重播</button></div>
+    <div class="kpi">a 被复用的次数<b id="k2n">0</b>　读 B 的步长<b>+4 字节</b>　连击次数<b id="k2h">0</b></div>
+    <div class="note" id="n2">点播放：看 A 的那一格亮着不动，B 和 C 一路向右扫。</div>
+    <div class="ledger">
+      <div class="lg"><b>读 A</b>一个 a 值读 1 次，最内层用 1024 次</div>
+      <div class="lg"><b>读 B</b>连续，一条 64B 装满 16 个元素</div>
+      <div class="lg"><b>写 C</b>C 的一行只有 4KB，留在 L1 里反复累加</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 场景 3 ============ -->
+<section id="s3">
+  <div class="card">
+    <h2>blocked 64：每个格子代表一个 64×64 的块</h2>
+    <div class="stage">
+      <div class="mat"><div class="tag" style="color:var(--a)">A 的块（16KB）</div><div class="grid" id="g3a"></div></div>
+      <div class="mat"><div class="tag" style="color:var(--b)">B 的块（16KB）</div><div class="grid" id="g3b"></div></div>
+      <div class="mat"><div class="tag" style="color:var(--c)">C 的块（16KB，累加）</div><div class="grid" id="g3c"></div></div>
+    </div>
+    <div class="row"><button id="p3" class="act">播放</button><button id="r3">重播</button></div>
+    <div class="kpi">三块同时驻留的工作集<b>48 KB</b>　每条 line 被用<b>满 64 字节</b>　块内复用<b>64 次</b></div>
+    <div class="note" id="n3">点播放：看三块怎么"成组"地走完整个矩阵。</div>
+    <div class="ledger">
+      <div class="lg"><b>为什么成组</b>A 的一块 × B 的一块，正好算出 C 的一块</div>
+      <div class="lg"><b>为什么是 64</b>三块各 16KB = 48KB，刚好贴近你的 L1</div>
+      <div class="lg"><b>和 GPU 的关系</b>GPU 上把"块"搬进共享内存，就是这三块</div>
+    </div>
+    <div class="tip">把 64 换成一个更大的数，三块就装不进缓存 → 和你在转置里看到的"块 128 暴跌"是同一件事。</div>
+  </div>
+</section>
+
+<script>
+/* 标签切换：切换时停掉所有动画 */
+document.querySelectorAll('.tab').forEach(t=>{
+  t.onclick=()=>{
+    document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
+    document.querySelectorAll('section').forEach(x=>x.classList.remove('on'));
+    t.classList.add('on');
+    document.getElementById(t.dataset.t).classList.add('on');
+    stopAll();
+  };
+});
+
+const N = 16;
+function build(id, cls){
+  const g = document.getElementById(id);
+  for (let i=0;i<N*N;i++){
+    const d = document.createElement('div');
+    d.className = 'cell ' + cls;
+    g.appendChild(d);
+  }
+  return g;
+}
+const g1a = build('g1a','ga'), g1b = build('g1b','gb'), g1c = build('g1c','gc');
+const g2a = build('g2a','ga'), g2b = build('g2b','gb'), g2c = build('g2c','gc');
+const g3a = build('g3a','ga'), g3b = build('g3b','gb'), g3c = build('g3c','gc');
+
+function clearAll(){
+  [g1a,g1b,g1c,g2a,g2b,g2c,g3a,g3b,g3c].forEach(g=>{
+    [...g.children].forEach(c=>{
+      c.classList.remove('hlA','hlB','hlC','bad');
+    });
+  });
+}
+let timers = [];
+function stopAll(){ timers.forEach(t=>clearInterval(t)); timers=[]; }
+
+/* ---------- 场景 1：i-j-k ---------- */
+let s1 = {j:0, k:0, reads:0, running:false};
+function reset1(){ clearAll(); s1={j:0,k:0,reads:0,running:false};
+  document.getElementById('n1').innerHTML='点播放：看红点怎么在 B 上"往下跳"。';
+  document.getElementById('k1n').textContent='0';
+  document.getElementById('k1c').textContent='—';
+}
+function play1(){
+  reset1();
+  s1.running = true;
+  const note = document.getElementById('n1');
+  const k1n = document.getElementById('k1n');
+  const k1c = document.getElementById('k1c');
+  const t = setInterval(()=>{
+    if (!s1.running) return;
+    // 清掉上一次的单格高亮（保留 C 的写入痕迹）
+    [...g1a.children].forEach(c=>c.classList.remove('hlA'));
+    [...g1b.children].forEach(c=>c.classList.remove('hlB','bad'));
+
+    const i = 0, j = s1.j, k = s1.k;
+    g1a.children[i*N+k].classList.add('hlA');
+    const bCell = g1b.children[k*N+j];
+    bCell.classList.add('hlB');
+    // 标出"这一列"的跳跃感：整列同色闪一下
+    for (let kk=0; kk<N; kk++) g1b.children[kk*N+j].classList.add('bad');
+    g1b.children[k*N+j].classList.add('hlB');
+
+    s1.reads++;
+    k1n.textContent = s1.reads;
+    k1c.textContent = '('+i+', '+j+')';
+
+    if (s1.k < N-1) {
+      s1.k++;
+    } else {
+      // 一个 (i,j) 算完：写 C，然后 j+1 → 整列 B 重新读
+      g1c.children[i*N+j].classList.add('hlC');
+      s1.k = 0;
+      s1.j++;
+      if (s1.j >= 4){
+        s1.running = false;
+        clearInterval(t);
+        note.innerHTML = '看红框：<strong>每换一个 j，B 的同一整列都要重读一遍</strong>；每次只用到 4 字节，却搬了一整条 64 字节。这就是 i-j-k 慢的原因。';
+      } else {
+        note.innerHTML = 'C['+'0'+','+(s1.j-1)+'] 写完了。下一个 j → B 的第 '+ (s1.j) +' 列<strong>从头再读一遍</strong>（红色标记的那些格子全是白搬的）。';
+      }
+    }
+  }, 90);
+  timers.push(t);
+}
+document.getElementById('p1').onclick=play1;
+document.getElementById('r1').onclick=()=>{stopAll();reset1();};
+
+/* ---------- 场景 2：i-k-j ---------- */
+function reset2(){ clearAll();
+  document.getElementById('n2').innerHTML='点播放：看 A 那一格亮着不动，B 和 C 一路向右扫。';
+  document.getElementById('k2n').textContent='0';
+  document.getElementById('k2h').textContent='0';
+}
+function play2(){
+  reset2();
+  const note=document.getElementById('n2'), kn=document.getElementById('k2n'), kh=document.getElementById('k2h');
+  let k = 0, j = 0, hits = 0, loops = 0;
+  [...g2a.children].forEach(c=>{ c.style.opacity = .55; });
+  const t = setInterval(()=>{
+    const i = 0;
+    // A 的一个 a 值，外层 k 读一次
+    [...g2a.children].forEach(c=>c.classList.remove('hlA'));
+    [...g2b.children].forEach(c=>c.classList.remove('hlB'));
+    [...g2c.children].forEach(c=>c.classList.remove('hlC'));
+    g2a.children[i*N+k].classList.add('hlA');
+    g2b.children[k*N+j].classList.add('hlB');
+    // C 的一整行都留着高亮（表示"这一行在缓存里反复加"）
+    for (let jj=0; jj<=j; jj++) g2c.children[i*N+jj].classList.add('hlC');
+
+    hits++;
+    kh.textContent = hits;
+    kn.textContent = loops + 1;   // 每个 a 被复用的轮数
+
+    if (j < N-1){ j++; }
+    else { j = 0; k++; loops = 0;
+      if (k >= 8){
+        clearInterval(t);
+        note.innerHTML='看到了吗：<strong>A 的每一个元素只被读一次</strong>（它在变量 a 里），而 B、C 都是<strong>一整行连续走</strong>。没有一步是在跳的。';
+        return;
+      }
+      note.innerHTML='B 的第 '+(k-1)+' 行读完，C 的第 0 行已经累加完；换下一个 k，A 取下一个 a。';
+    }
+    if (j % 16 === 0) loops++;
+  }, 45);
+  timers.push(t);
+}
+document.getElementById('p2').onclick=play2;
+document.getElementById('r2').onclick=()=>{stopAll();reset2();};
+
+/* ---------- 场景 3：blocked ---------- */
+function reset3(){ clearAll();
+  document.getElementById('n3').innerHTML='点播放：看三块怎么"成组"地走完整个矩阵。'; }
+function play3(){
+  reset3();
+  const note = document.getElementById('n3');
+  const seq = [];
+  for (let ii=0; ii<4; ii++)
+    for (let kk=0; kk<4; kk++)
+      for (let jj=0; jj<4; jj++)
+        seq.push([ii,kk,jj]);
+  let p = 0;
+  const t = setInterval(()=>{
+    if (p >= seq.length){ clearInterval(t);
+      note.innerHTML='整个矩阵走完。每个块的 64×64 个元素<strong>在其存活期间被反复使用</strong>，一次都没被挤出去，因为三块一共只有 48KB。';
+      return; }
+    const [ii,kk,jj] = seq[p];
+    [...g3a.children].forEach(c=>c.classList.remove('hlA'));
+    [...g3b.children].forEach(c=>c.classList.remove('hlB'));
+    [...g3c.children].forEach(c=>c.classList.remove('hlC'));
+    // A 的 (ii, kk) 块、B 的 (kk, jj) 块、C 的 (ii, jj) 块
+    g3a.children[ii*N+kk].classList.add('hlA');
+    g3b.children[kk*N+jj].classList.add('hlB');
+    g3c.children[ii*N+jj].classList.add('hlC');
+    // 把该行/该列已算过的 C 块也标上（表示累加过的都留着）
+    for (let x=0; x<=jj; x++) g3c.children[ii*N+x].classList.add('hlC');
+    note.innerHTML='当前：A['+ii+','+kk+'] × B['+kk+','+jj+'] → 累加到 C['+ii+','+jj+']。三块各 16KB，同时在缓存里。';
+    p++;
+  }, 110);
+  timers.push(t);
+}
+document.getElementById('p3').onclick=play3;
+document.getElementById('r3').onclick=()=>{stopAll();reset3();};
+
+reset1(); reset2(); reset3();
+</script>
+</body>
+</html>
