@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>缓存 · 内存 · 多核：全知识点动画</title>
+<style>
+  :root{
+    --bg:#080d18; --panel:#111a2e; --line:#22314f; --txt:#dbe6f5; --dim:#8296b8;
+    --acc:#4ea1ff; --good:#19d3a2; --bad:#ff6b6b; --warn:#ffc857; --pur:#a78bfa;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);
+    font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",ui-sans-serif,system-ui,sans-serif}
+  header{position:sticky;top:0;z-index:9;display:flex;align-items:center;gap:14px;
+    padding:14px 22px;background:rgba(8,13,24,.86);backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line)}
+  header h1{margin:0;font-size:17px;font-weight:700;letter-spacing:.4px}
+  header .sub{font-size:12px;color:var(--dim)}
+  header .btns{margin-left:auto;display:flex;gap:8px}
+  header button{background:#16213a;color:var(--txt);border:1px solid var(--line);
+    border-radius:8px;padding:7px 13px;font-size:12.5px;cursor:pointer}
+  header button:hover{border-color:var(--acc);color:#fff}
+  main{display:grid;grid-template-columns:236px 1fr;gap:18px;padding:18px 22px 26px;max-width:1320px;margin:0 auto}
+  aside{display:flex;flex-direction:column;gap:6px}
+  aside button{text-align:left;background:transparent;border:1px solid transparent;border-left:2px solid var(--line);
+    color:var(--dim);border-radius:6px;padding:9px 12px;font-size:13px;cursor:pointer;transition:.15s}
+  aside button:hover{color:var(--txt);background:#0e1526}
+  aside button.on{color:#fff;background:#16213a;border-left-color:var(--acc)}
+  .stage{background:#0a1020;border:1px solid var(--line);border-radius:14px;padding:10px;overflow:auto}
+  canvas{display:block;margin:0 auto}
+  .cap{margin-top:14px;background:#0e1526;border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .cap h2{margin:0 0 6px;font-size:15px;font-weight:700}
+  .cap p{margin:0;font-size:13.5px;line-height:1.75;color:#b9c8de}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chips span{font-size:12px;padding:5px 10px;border-radius:999px;background:#12203a;
+    border:1px solid #1f3b63;color:#a8c6ee;font-variant-numeric:tabular-nums}
+  .notes{margin:14px 0 0;padding:0;list-style:none}
+  .notes li{position:relative;padding:9px 12px 9px 26px;margin-bottom:8px;background:#0b1526;
+    border:1px solid #1b2b47;border-radius:9px;font-size:13px;line-height:1.7;color:#b9c8de}
+  .notes li::before{content:"·";position:absolute;left:12px;top:8px;color:var(--acc);font-weight:700}
+  .notes li b{color:#e8f1ff}
+  .hint{margin-top:12px;font-size:12px;color:#5f7291}
+  @media (max-width:900px){ main{grid-template-columns:1fr} aside{flex-direction:row;flex-wrap:wrap} }
+</style>
+</head>
+<body>
+<header>
+  <h1>缓存 · 内存 · 多核：全知识点动画</h1>
+  <span class="sub">数据均为本机实测（i5-13500HX · L1 48KB/12路/64组 · RTX 4060 Laptop）</span>
+  <span class="btns">
+    <button id="pp">暂停</button>
+    <button id="next">下一幕 ▸</button>
+  </span>
+</header>
+<main>
+  <aside id="nav"></aside>
+  <section>
+    <div class="stage"><canvas id="cv"></canvas></div>
+    <div class="cap">
+      <h2 id="capTitle"></h2>
+      <p id="capText"></p>
+      <div class="chips" id="chips"></div>
+      <ul class="notes" id="notes"></ul>
+      <div class="hint">← → 切换场景 · 空格 暂停/继续</div>
+    </div>
+  </section>
+</main>
+
+<script>
+/* ================= 基础 ================= */
+const CW = 960, CH = 540;
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const DPR = Math.min(2, window.devicePixelRatio || 1);
+cv.width = CW * DPR; cv.height = CH * DPR;
+cv.style.width = CW + 'px'; cv.style.height = CH + 'px';
+ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+const C = {
+  panel:'#111a2e', panel2:'#16213a', line:'#22314f', txt:'#dbe6f5', dim:'#8296b8',
+  acc:'#4ea1ff', good:'#19d3a2', bad:'#ff6b6b', warn:'#ffc857', pur:'#a78bfa'
+};
+
+function bg(){
+  const g = ctx.createLinearGradient(0, 0, 0, CH);
+  g.addColorStop(0, '#0a0f1c'); g.addColorStop(1, '#0c1322');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, CW, CH);
+  ctx.strokeStyle = 'rgba(255,255,255,.028)'; ctx.lineWidth = 1;
+  for (let x = 0; x < CW; x += 40){ ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, CH); ctx.stroke(); }
+  for (let y = 0; y < CH; y += 40){ ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(CW, y); ctx.stroke(); }
+}
+function rr(x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function panel(x, y, w, h, title){
+  ctx.fillStyle = C.panel; rr(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.lineWidth = 1; rr(x, y, w, h, 14); ctx.stroke();
+  if (title) T(title, x + 15, y + 24, { size:12.5, color:C.dim, bold:true });
+}
+function box(x, y, w, h, r, fill, stroke){
+  ctx.fillStyle = fill; rr(x, y, w, h, r); ctx.fill();
+  if (stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = 1.5; rr(x, y, w, h, r); ctx.stroke(); }
+}
+function T(s, x, y, o){
+  o = o || {};
+  const size = o.size || 13;
+  const color = o.color || C.txt;
+  const align = o.align || 'left';
+  ctx.font = (o.bold ? '700 ' : '500 ') + size + 'px ' +
+    (o.mono ? 'ui-monospace,SFMono-Regular,Consolas,monospace' : 'ui-sans-serif,system-ui,sans-serif');
+  ctx.fillStyle = color; ctx.textAlign = align;
+  ctx.fillText(s, x, y); ctx.textAlign = 'left';
+}
+function arrow(x1, y1, x2, y2, color, lw){
+  lw = lw || 2;
+  ctx.strokeStyle = color; ctx.lineWidth = lw;
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  const a = Math.atan2(y2 - y1, x2 - x1), s = 7;
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 - s * Math.cos(a - 0.4), y2 - s * Math.sin(a - 0.4));
+  ctx.lineTo(x2 - s * Math.cos(a + 0.4), y2 - s * Math.sin(a + 0.4));
+  ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+}
+function clamp(v, a, b){ return v < a ? a : (v > b ? b : v); }
+
+/* 分步讲解用的顶部条 */
+function stepHdr(n, total, title, caption){
+  panel(34, 12, 892, 78, '');
+  box(46, 26, 76, 26, 6, '#1b2b48', C.acc);
+  T(n + ' / ' + total, 84, 44, { size:12.5, align:'center', color:'#fff', mono:true, bold:true });
+  T(title, 136, 44, { size:14, bold:true, color:C.txt });
+  T(caption, 46, 76, { size:12.5, color:'#a8bcd8' });
+}
+
+/* ================= ① Cache Line ================= */
+function sceneLine(t){
+  bg();
+  const P1 = { x:34, y:52, w:430, h:206 }, P2 = { x:496, y:52, w:430, h:206 };
+  panel(P1.x, P1.y, P1.w, P1.h, '连续访问 · 步长 4 B');
+  panel(P2.x, P2.y, P2.w, P2.h, '跳读 · 步长 64 B');
+
+  const cells = 16, cw = 23, gap = 2, ch = 38;
+  const drawCells = function(P, litFrom, only){
+    const x0 = P.x + 16, y0 = P.y + 74;
+    T('一条 cache line = 64 字节 = 16 个 int', x0, y0 - 14, { size:12, color:C.dim });
+    for (let i = 0; i < cells; i++){
+      const x = x0 + i * (cw + gap);
+      let on = false, col = C.good;
+      if (only === undefined){ on = i < litFrom; }
+      else { on = (i === only); col = C.warn; }
+      box(x, y0, cw, ch, 4, on ? col : '#1a2440', on ? 'rgba(255,255,255,.5)' : C.line);
+      if (on) T(String(i), x + cw / 2, y0 + 24, { size:11, color:'#08131a', align:'center', bold:true, mono:true });
+    }
+    ctx.strokeStyle = C.line; ctx.lineWidth = 1.2;
+    ctx.strokeRect(x0 - 1, y0 - 6, cells * (cw + gap) + 1, ch + 12);
+    T('↑ 64 字节', x0 + cells * (cw + gap) / 2, y0 + ch + 26, { size:11.5, color:C.dim, align:'center' });
+  };
+
+  const filled = clamp(Math.floor(((t * 4.2) % 19)), 0, 16);
+  drawCells(P1, filled);
+  T(filled < 16 ? ('已用 ' + (filled * 4) + ' B / 64 B') : '已用 64 B / 64 B → 100%',
+    P1.x + 16, P1.y + 186, { size:13, color:C.good, bold:true });
+  T('实测 0.36 ns / 次', P1.x + P1.w - 16, P1.y + 186, { size:12.5, color:C.dim, align:'right' });
+
+  const only = Math.floor(t * 3.4) % 16;
+  drawCells(P2, 0, only);
+  T('已用 4 B / 64 B → 6.25%', P2.x + 16, P2.y + 186, { size:13, color:C.warn, bold:true });
+  T('实测 3.73 ns / 次', P2.x + P2.w - 16, P2.y + 186, { size:12.5, color:C.dim, align:'right' });
+
+  panel(34, 286, 892, 216, '这一条 line 的账');
+  T('内存不按 4 字节卖，它按一条 64 字节卖。你用掉几个元素，就决定了每次搬运的真实单价。', 52, 344, { size:13.5, color:'#b9c8de' });
+  T('单价 = 一趟往返 ÷ 这一趟被用掉的字节', 52, 384, { size:14, color:C.acc, bold:true, mono:true });
+  T('一条 line 装几个元素：64 ÷ 元素大小    →  int 装 16 个，double 装 8 个', 52, 418, { size:13.5, color:C.txt, mono:true });
+  T('用掉几成：需要的宽度 ÷ 64    →  连续满 64 B = 100%，只要 1 个 int = 1/16', 52, 450, { size:13.5, color:C.txt, mono:true });
+  T('所以：连续读 = 0.36 ns，跳 64 B 读 = 3.73 ns —— 同一块内存，10 倍差。', 52, 484, { size:13, color:C.dim });
+}
+
+/* ================= ② 按行 vs 按列 ================= */
+function sceneRowCol(t){
+  bg();
+  const mode = Math.floor(t / 5) % 2; // 0 行 1 列
+  const N = 12, cell = 28, x0 = 66, y0 = 116;
+  panel(34, 52, 596, 442, mode ? '按列扫：每步跨 4000 × 4 = 16000 字节' : '按行扫：一步一个，连续');
+
+  const step = Math.floor(t * 9) % (N * N);
+  const ci = Math.floor(step / N), cj = step % N;
+  const main = mode ? C.bad : C.good;
+
+  for (let y = 0; y < N; y++){
+    for (let x = 0; x < N; x++){
+      let vis = false;
+      if (!mode) vis = (y < ci) || (y === ci && x <= cj);
+      else vis = (x < cj) || (x === cj && y <= ci);
+      const on = (x === cj && y === ci);
+      box(x0 + x * cell, y0 + y * cell, cell - 2, cell - 2, 3,
+        on ? main : (vis ? (mode ? 'rgba(255,107,107,.28)' : 'rgba(25,211,162,.26)') : '#16213a'),
+        on ? '#fff' : 'rgba(255,255,255,.07)');
+    }
+  }
+  if (mode){
+    ctx.strokeStyle = 'rgba(255,107,107,.55)'; ctx.lineWidth = 1.4;
+    ctx.strokeRect(x0 + cj * cell - 3, y0 - 3, cell + 4, N * cell + 4);
+  } else {
+    ctx.strokeStyle = 'rgba(25,211,162,.55)'; ctx.lineWidth = 1.4;
+    ctx.strokeRect(x0 - 3, y0 + ci * cell - 3, N * cell + 4, cell + 4);
+  }
+  T(mode ? '红框：一条「列」要跨 250 条 line、4 个页' : '绿框：一条「行」只占 250 条连续的 line',
+    x0, y0 + N * cell + 34, { size:12.5, color:main });
+
+  panel(650, 52, 276, 442, '同一份数据，两种走法');
+  const rows = [
+    { k:'按行扫', a:'0.253 ns', b:'15.81 GB/s', c:C.good },
+    { k:'按列扫', a:'5.340 ns', b:'0.75 GB/s', c:C.bad }
+  ];
+  rows.forEach(function(r, i){
+    const y = 96 + i * 118;
+    box(666, y, 244, 100, 10, mode === (i ? 1 : 0) ? '#16213a' : '#0e1729',
+      mode === (i ? 1 : 0) ? r.c : 'rgba(255,255,255,.07)');
+    T(r.k, 682, y + 28, { size:14, bold:true, color:r.c });
+    T(r.a, 682, y + 58, { size:16, bold:true, mono:true, color:C.txt });
+    T(r.b, 682, y + 82, { size:12.5, mono:true, color:C.dim });
+  });
+  box(666, 336, 244, 100, 10, '#12203a', '#1f3b63');
+  T('相差 21.10 倍', 788, 378, { size:19, bold:true, align:'center', color:C.warn });
+  T('元素个数完全相同', 788, 406, { size:12.5, align:'center', color:C.dim });
+  T('差异 100% 来自访问顺序', 788, 424, { size:12, align:'center', color:C.dim });
+  T('sum 两边都是 16000000', 788, 470, { size:11.5, align:'center', color:C.dim });
+}
+
+/* ================= ③ 转置与分块 ================= */
+function sceneTranspose(t){
+  bg();
+  const blocked = (Math.floor(t / 7) % 2) === 1;
+  panel(34, 52, 546, 300, blocked ? '分块转置：一块 32×32 = 8 KB，装得进 L1' : '朴素转置：写连续，读端每步跳 16384 字节');
+
+  const N = 6, cell = 26, sx = 76, dy = 140;
+  for (let y = 0; y < N; y++){
+    for (let x = 0; x < N; x++){
+      box(sx + x * cell, dy + y * cell, cell - 2, cell - 2, 3, '#16213a', 'rgba(255,255,255,.06)');
+    }
+  }
+  T('源矩阵 src[j][i]', sx + N * cell / 2, dy - 14, { size:12, color:C.dim, align:'center' });
+
+  const p = Math.floor(t * 4) % (blocked ? 4 : N * N);
+  if (blocked){
+    const bx = p % 2, by = Math.floor(p / 2) % 2;
+    ctx.strokeStyle = C.good; ctx.lineWidth = 2;
+    ctx.strokeRect(sx + bx * 3 * cell - 3, dy + by * 3 * cell - 3, 3 * cell + 4, 3 * cell + 4);
+    T('块内反复命中 → 0.842 ns / 元素', sx + N * cell / 2, dy + N * cell + 30,
+      { size:13, color:C.good, align:'center', bold:true });
+  } else {
+    const i = Math.floor(p / N), j = p % N;
+    ctx.strokeStyle = C.bad; ctx.lineWidth = 1.6;
+    ctx.strokeRect(sx + j * cell - 3, dy + i * cell - 3, cell + 4, cell + 4);
+    ctx.beginPath();
+    ctx.moveTo(sx + j * cell + cell / 2, dy + i * cell + cell / 2);
+    ctx.lineTo(sx + N * cell + 34, dy + i * cell + cell / 2);
+    ctx.stroke();
+    T('← 这一读跨了 16384 字节', sx + N * cell + 40, dy + i * cell + cell / 2 + 4,
+      { size:12, color:C.bad });
+    T('读端每步 8.059 ns / 元素', sx + N * cell / 2, dy + N * cell + 30,
+      { size:13, color:C.bad, align:'center', bold:true });
+  }
+
+  panel(596, 52, 330, 300, '块边长扫描（ms，越低越好）');
+  const bars = [
+    { k:'8', v:44.77 }, { k:'16', v:25.08 }, { k:'32', v:19.74 },
+    { k:'64', v:21.40 }, { k:'128', v:59.11 }, { k:'256', v:71.74 }
+  ];
+  const maxV = 80, baseY = 318, bh = 210, bw = 34, gapx = 18;
+  bars.forEach(function(b, i){
+    const h = b.v / maxV * bh, x = 618 + i * (bw + gapx);
+    const best = (b.k === '32');
+    box(x, baseY - h, bw, h, 4, best ? C.warn : (b.v > 40 ? C.bad : C.acc), 'rgba(255,255,255,.1)');
+    T(b.k, x + bw / 2, baseY + 18, { size:11.5, align:'center', color:C.dim, mono:true });
+    T(String(b.v), x + bw / 2, baseY - h - 7, { size:11, align:'center', color:best ? C.warn : C.txt, mono:true });
+  });
+  ctx.strokeStyle = C.line; ctx.beginPath(); ctx.moveTo(610, baseY); ctx.lineTo(908, baseY); ctx.stroke();
+
+  panel(34, 372, 892, 130, '两个方向的教训');
+  T('太小的块：块数变多（边长 8 → 4096 个块）、每块只复用 8 次，开块开销摊不薄 → 44.77 ms', 52, 404, { size:13, color:'#b9c8de' });
+  T('太大的块：块内工作集超过 L1（边长 256 → 512 KB）→ 退回上一层缓存 → 71.74 ms', 52, 432, { size:13, color:'#b9c8de' });
+  T('经验法则：块内工作集 ≈ 缓存的 1/4 → 32KB 的 L1 → 8KB → 边长 32。实测 9.57 倍（朴素 135.21 → 14.13 ms）', 52, 466, { size:13.5, color:C.warn, bold:true });
+}
+
+/* ================= ④ 冲突 miss（分步讲解） ================= */
+function sceneConflict(t){
+  bg();
+  const D = 6.2;
+  const step = Math.floor(t / D) % 6;
+  const prog = Math.min(1, ((t % D) / D) * 3);
+
+  const heads = [
+    ['第 1 步 · 缓存长什么样', '64 张桌子（组）× 每张 12 个座位（路）。地址每 4 KB 就把这 64 张桌子走一遍。'],
+    ['第 2 步 · 组号怎么算：组号 =（地址 ÷ 64）% 64', '地址每加 1024 B → 组号 +16；加 4096 B → 正好绕一圈回到组 0。'],
+    ['第 3 步 · A 情况：每次跳 1024 B', '128 条 line 全挤进 4 张桌子，每张要坐 32 条 —— 只有 12 个座位，溢出 20 条。'],
+    ['第 4 步 · B 情况：每次跳 1088 B', '1088 ÷ 64 = 17，绕不整圈 → 64 张桌子每张只坐 2 条，谁也不挤谁。'],
+    ['第 5 步 · C 情况：每次跳 4096 B', '4096 ÷ 64 = 64 → %64 = 0，全部落在组 0 这一张桌子，128 条挤 12 个座位。'],
+    ['第 6 步 · 结论：为什么只差 2.6 倍', '工作集只有 8 KB（L1 的 25%）。掉出 L1 的 L2 全接住，且多个请求同时在飞，等待被重叠。']
+  ];
+  stepHdr(step + 1, 6, heads[step][0], heads[step][1]);
+
+  if (step === 5){ summaryConflict(t, prog); return; }
+
+  const tx = [58, 296, 534, 772], ty = 152, tw = 190, th = 150;
+  const counts = step === 2 ? [32, 32, 32, 32]
+              : step === 3 ? [2, 2, 2, 2]
+              : step === 4 ? [128, 0, 0, 0]
+              : [0, 0, 0, 0];
+
+  tx.forEach(function(x, k){
+    box(x, ty, tw, th, 10, '#111a2e', 'rgba(255,255,255,.12)');
+    T('组 ' + (k * 16), x + 12, ty + 22, { size:12.5, bold:true, color:C.acc });
+    T('12 个座位', x + tw - 12, ty + 22, { size:10.5, align:'right', color:C.dim });
+
+    let label = '';
+    if (step === 1 || step === 2) label = '地址 ' + (k * 1024) + ' B → 组 ' + (k * 16);
+    else if (step === 3) label = '1088 × n → 组 17n';
+    else if (step === 4 && k === 0) label = '地址 4096 B → 组 0';
+    if (label) T(label, x + tw / 2, ty - 12, { size:11, align:'center', color:C.pur, mono:true });
+
+    for (let s = 0; s < 12; s++){
+      const sx = x + 13 + (s % 4) * 44, sy = ty + 34 + Math.floor(s / 4) * 32;
+      const on = s < prog * counts[k];
+      const over = counts[k] > 12 && s >= 11;
+      box(sx, sy, 36, 26, 4, on ? (over ? C.bad : C.good) : '#1a2440',
+        on ? 'rgba(255,255,255,.35)' : C.line);
+    }
+    if (counts[k] > 12){
+      T('+' + (counts[k] - 12) + ' 条溢出', x + tw / 2, ty + th + 18,
+        { size:12.5, align:'center', color:C.bad, bold:true });
+      arrow(x + tw / 2, ty + th - 6, x + tw / 2, ty + th + 4, C.bad, 1.6);
+    } else {
+      T(counts[k] ? (counts[k] + ' 条线') : '空着', x + tw / 2, ty + th + 18,
+        { size:11.5, align:'center', color: counts[k] ? C.good : C.dim });
+    }
+  });
+
+  panel(34, 380, 892, 148, '');
+  if (step <= 1){
+    T('一张桌子 = 一个「组」；12 个座位 = 同时能待在这张桌子的 line 条数。', 52, 410, { size:13, color:'#b9c8de' });
+    T('组号 =（地址 ÷ 64）% 64   ← 就是你第 1 章那个「每 4 KB 走一遍 64 个组」', 52, 438, { size:13, color:C.warn, mono:true });
+    T('关键：128 条 line 只占 8 KB（L1 的 25%）。「容量够」不等于「桌子够」—— 全看你落在哪几张桌子。', 52, 472, { size:13, color:'#b9c8de' });
+  } else if (step === 2){
+    T('max lines/set = 32 > 12  →  后 20 条必须把先来的踢出去（LRU）：刚搬进来就被踢，白搬一趟', 52, 410, { size:13, color:C.bad });
+    T('实测 0.46 ns / 次   （作为对照，B 是 0.18 ns）', 52, 438, { size:13, color:C.txt, mono:true });
+    T('工作集一点没变大，只是「落的位置」变错了 —— 这叫冲突 miss（容量 miss 是另一回事）', 52, 472, { size:12.5, color:C.dim });
+  } else if (step === 3){
+    T('max lines/set = 2 ≤ 12  →  一次也不用互踢', 52, 410, { size:13, color:C.good });
+    T('实测 0.18 ns / 次 —— 三种情况里最快', 52, 438, { size:13, color:C.txt, mono:true });
+    T('同样是 128 条 line、同样 8 KB 工作集，只把「地址走法」换了：17 与 64 互质，所以能摊满 64 组', 52, 472, { size:12.5, color:C.dim });
+  } else {
+    T('max lines/set = 128 ≫ 12  →  一张桌子要翻台 128 次', 52, 410, { size:13, color:C.bad });
+    T('实测 0.50 ns / 次（比 A 还慢，但也没慢到 10 倍）', 52, 438, { size:13, color:C.txt, mono:true });
+    T('因为只有 8 KB：被踢出去的数据都躺在 L2 里，接得住', 52, 472, { size:12.5, color:C.dim });
+  }
+}
+
+function summaryConflict(t, prog){
+  panel(34, 140, 892, 340, '三种情况的账（工作集都是 128 条 line = 8 KB = L1 的 25%）');
+  const rows = [
+    { k:'A · 跳 1024 B', set:'4 组 × 32 条', ns:0.46, c:C.bad },
+    { k:'B · 跳 1088 B', set:'64 组 × 2 条', ns:0.18, c:C.good },
+    { k:'C · 跳 4096 B', set:'1 组 × 128 条', ns:0.50, c:'#ff9f43' }
+  ];
+  rows.forEach(function(r, i){
+    const y = 186 + i * 92;
+    box(58, y, 844, 72, 10, '#0e1729', 'rgba(255,255,255,.07)');
+    T(r.k, 80, y + 30, { size:14, bold:true, color:r.c });
+    T(r.set, 80, y + 54, { size:11.5, color:C.dim, mono:true });
+    const w = r.ns / 0.6 * 360 * prog;
+    box(320, y + 18, Math.max(6, w), 18, 5, r.c, 'rgba(255,255,255,.15)');
+    T(r.ns.toFixed(2) + ' ns/次', 700, y + 44, { size:15, bold:true, mono:true, color:C.txt });
+  });
+  T('A 比 B 慢 2.6 倍，不是 10 倍：被踢出的数据在 L2，且等待被并行重叠。', 58, 452, { size:13, color:C.warn, bold:true });
+
+  panel(34, 492, 892, 36, '');
+  T('一句话：容量够 ≠ 不慢；「每组几条」才是那张账单。', 52, 516, { size:13, color:'#b9c8de' });
+}
+
+/* ================= ⑤ 延迟阶梯 ================= */
+function sceneLatency(t){
+  bg();
+  panel(34, 52, 892, 442, '四层账单：一次往返要等多久（柱长按 √ 缩放，否则 L1 看不见）');
+
+  const rungs = [
+    { n:'L1 命中', v:1.34, sz:'48 KB', c:C.good },
+    { n:'L2 命中', v:3.18, sz:'1.25 MB', c:C.acc },
+    { n:'L3 命中', v:4.56, sz:'24 MB', c:C.pur },
+    { n:'内存',   v:105.47, sz:'16 GB', c:C.bad }
+  ];
+  const cx = 66, cy = 306;
+  box(cx - 20, cy - 34, 116, 82, 10, '#16213a', C.line);
+  T('CPU 核', cx + 38, cy + 2, { size:13, align:'center', color:C.txt, bold:true });
+  T('要数据', cx + 38, cy + 24, { size:11.5, align:'center', color:C.dim });
+
+  const active = Math.floor(t / 2.3) % 4;
+  rungs.forEach(function(r, k){
+    const y = 96 + k * 86, x = 236;
+    const w = 560 * Math.sqrt(r.v / 105.47);
+    const on = (k === active);
+    box(x, y, w, 44, 8, on ? '#1a2949' : '#141d33', on ? r.c : 'rgba(255,255,255,.06)');
+    T(r.n, x - 12, y + 20, { size:13, align:'right', color: on ? r.c : C.dim, bold:on });
+    T(r.sz, x - 12, y + 38, { size:11, align:'right', color:C.dim, mono:true });
+    T(String(r.v) + ' ns', x + 12, y + 28, { size:16, bold:true, mono:true, color: on ? '#fff' : '#8fa3c4' });
+    T('×' + (r.v / 1.34).toFixed(0) + ' L1', x + w - 12, y + 28, { size:12, align:'right', mono:true, color: on ? '#fff' : '#6d80a2' });
+    if (on){
+      const ph = (t % 2.3) / 2.3;
+      const bx = x + w * (ph < .5 ? ph * 2 : 2 - ph * 2);
+      ctx.beginPath(); ctx.arc(bx, y + 22, 6, 0, Math.PI * 2);
+      ctx.fillStyle = r.c; ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 1; ctx.stroke();
+      arrow(cx + 100, cy - 10, bx - 8, y + 22, 'rgba(255,255,255,.18)', 1.4);
+    }
+  });
+
+  panel(34, 466, 892, 56, '');
+  T('最贵的一次往返 = 内存 105.47 ns = L1 的 79 倍', 52, 492, { size:14, color:C.warn, bold:true });
+  T('48→64 KB 只涨 46%：1024 条 line 溢出 768 条的 L1 25%，加权 0.75×1.34 + 0.25×3.2 ≈ 1.8', 52, 512, { size:11.5, color:C.dim });
+}
+
+/* ================= ⑥ 矩阵乘法三种循环（分步讲解） ================= */
+function sceneMatmul(t){
+  bg();
+  const D = 6.5;
+  const step = Math.floor(t / D) % 5;
+  const heads = [
+    ['第 1 步 · 三块内存长什么样', 'C[i][j] 要用 A 的第 i 行（N 个数）和 B 的第 j 列（N 个数）。N=1024 时一行 = 4096 字节 = 64 条 line。'],
+    ['第 2 步 · i-j-k：最内层是 k，所以每步跳一整行', '算完一个 C[i][j] 就去读 B[k+1][j]，中间隔了 4096 字节。一条 64 B 的 line 只用掉 4 B。'],
+    ['第 3 步 · i-k-j：把 j 提到最内层，变成连续读', 'B 的整行从头读到尾（64 B 全部用上），C 的一行留在 L1 反复累加，A[i][k] 只读一次进寄存器。'],
+    ['第 4 步 · 倍数为什么是 32.2 而不是 16', '16 只算了搬运量；i-k-j 还被向量化了（一条指令 8 个 int），算术速度再乘约 2 倍。'],
+    ['第 5 步 · blocked：在 i-k-j 之上再切块', '把 k 切成 64 一段，B 的跳跃范围缩进块内。但 N=1024 只有 4 MB 装得下，分块反而多付 1.32 倍开销。']
+  ];
+  stepHdr(step + 1, 5, heads[step][0], heads[step][1]);
+
+  const N = 10, cell = 43, x0 = 72, bw = N * cell;
+  const ai = 3, bj = 6;
+  const kk = (step === 1) ? (Math.floor(t * 2.4) % N) : 5;
+
+  /* A：一整行连续 */
+  T('A（按行存放）：第 i 行 = N 个连续的 int', x0, 110, { size:11.5, color:C.dim });
+  for (let x = 0; x < N; x++){
+    const on = (step === 1 || step === 2) && x === kk;
+    box(x0 + x * cell, 124, cell - 3, 30, 4, on ? C.good : '#16213a', on ? '#fff' : 'rgba(255,255,255,.06)');
+  }
+  if (step === 0){
+    ctx.strokeStyle = C.good; ctx.lineWidth = 2; ctx.strokeRect(x0 - 5, 119, bw + 6, 40);
+    T('整行都要读', x0 + bw + 14, 144, { size:11.5, color:C.good });
+  }
+  if (step === 2){
+    T('A[i][k] 只读 1 次 → 存进寄存器', x0 + bw + 14, 144, { size:11.5, color:C.good });
+  }
+
+  /* B：N 行，列是散的 */
+  T('B（也按行存放）：第 j 列 = 散在 N 行里，行与行之间隔一行（= 4096 字节）', x0, 178, { size:11.5, color:C.dim });
+  const rowH = 21, by0 = 186;
+  for (let y = 0; y < N; y++){
+    for (let x = 0; x < N; x++){
+      let f = '#16213a', s = 'rgba(255,255,255,.06)';
+      if (step === 0 && x === bj){ f = 'rgba(255,107,107,.26)'; s = C.bad; }
+      if (step === 1 && x === bj){ f = (y === kk) ? C.bad : 'rgba(255,107,107,.16)'; s = (y === kk) ? '#fff' : 'rgba(255,107,107,.35)'; }
+      if (step === 2 && y === kk){ f = C.good; s = '#fff'; }
+      if (step === 4 && y < 5 && x < 5){ f = 'rgba(78,161,255,.55)'; s = C.acc; }
+      box(x0 + x * cell, by0 + y * rowH, cell - 3, 18, 3, f, s);
+    }
+  }
+  /* 右侧标尺：每行之间 4096 字节 */
+  if (step <= 1){
+    ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x0 + bw + 8, by0); ctx.lineTo(x0 + bw + 8, by0 + (N - 1) * rowH + 18); ctx.stroke();
+    T('每往下一行', x0 + bw + 16, by0 + 60, { size:11, color:C.dim });
+    T('= 4096 字节', x0 + bw + 16, by0 + 78, { size:11, color:C.warn, mono:true });
+  }
+  if (step === 1){
+    const cy = by0 + kk * rowH + 9, ny = by0 + ((kk + 1) % N) * rowH + 9;
+    arrow(x0 + bj * cell + cell / 2, cy, x0 + bj * cell + cell / 2, ny, C.bad, 2.6);
+    T('↑', 520, 300, { size:14, color:C.bad, align:'center' });
+    T('跨 4096 B', 530, 322, { size:10.5, color:C.bad });
+    T('= 64 条 line', 530, 338, { size:10.5, color:C.bad });
+    T('只为 4 字节', 530, 354, { size:10.5, color:C.bad });
+  }
+  if (step === 2){
+    arrow(x0, by0 + kk * rowH + 9, x0 + bw, by0 + kk * rowH + 9, C.good, 2.2);
+  }
+  if (step === 4){
+    ctx.strokeStyle = C.acc; ctx.lineWidth = 2;
+    ctx.strokeRect(x0 - 4, by0 - 4, 5 * cell + 5, 5 * rowH + 5);
+    arrow(x0 + 2 * cell, by0 + 2 * rowH + 9, x0 + 3 * cell, by0 + 2 * rowH + 9, C.acc, 2);
+    T('块内 5×5：跳转只在块里，省掉大部分搬运', x0 + 5 * cell + 16, by0 + 40, { size:11, color:C.acc });
+  }
+
+  /* C：一行 */
+  T('C：第 i 行 = N 个连续的 int（累加结果留在这里）', x0, 412, { size:11.5, color:C.dim });
+  for (let x = 0; x < N; x++){
+    const on = (step === 0 && x === bj) || step >= 1;
+    box(x0 + x * cell, 426, cell - 3, 30, 4, on ? (step === 0 ? C.warn : '#1b3252') : '#16213a',
+      on ? (step === 0 ? '#fff' : 'rgba(78,161,255,.5)') : 'rgba(255,255,255,.06)');
+  }
+
+  /* 右侧数据 */
+  panel(640, 100, 286, 310, '同一条公式，三种写法');
+  const rows = [
+    { k:'i-j-k', ns:'2.683', gop:'0.37', c:C.bad },
+    { k:'i-k-j', ns:'0.083', gop:'12.01', c:C.good },
+    { k:'blocked', ns:'0.110', gop:'9.12', c:C.acc }
+  ];
+  const cur = step === 1 ? 0 : (step === 2 || step === 3 ? 1 : (step === 4 ? 2 : -1));
+  rows.forEach(function(r, i){
+    const y = 140 + i * 88;
+    box(658, y, 250, 74, 10, i === cur ? '#16213a' : '#0e1729', i === cur ? r.c : 'rgba(255,255,255,.07)');
+    T(r.k, 674, y + 26, { size:12.5, bold:true, color:r.c });
+    T(r.ns + ' ns/op', 674, y + 50, { size:14, bold:true, mono:true, color:C.txt });
+    T(r.gop + ' Gop/s', 674, y + 66, { size:11.5, mono:true, color:C.dim });
+  });
+
+  /* 64 字节利用率条 */
+  const lx = 72, ly = 488, lw = 24;
+  T((step === 0) ? '一条 64 B 的 line：现在用了多少？' :
+    (step === 1 ? 'i-j-k：一条 line 只用掉 4 B → 6.25%' :
+      'i-k-j：一条 line 64 B 全部用满 → 100%'),
+    72, 474, { size:12.5, color: (step === 1 ? C.bad : C.good), bold:true });
+  for (let i = 0; i < 16; i++){
+    const on = (step >= 2) || (step === 1 && i === 0);
+    box(lx + i * lw, ly, lw - 2, 22, 3, on ? (step === 1 ? C.warn : C.good) : '#18233e',
+      on ? 'rgba(255,255,255,.3)' : C.line);
+  }
+  T(step >= 2 ? '64 / 64 字节' : '4 / 64 字节', lx + 16 * lw + 12, ly + 16, { size:12, mono:true, color:'rgba(255,255,255,.8)' });
+
+  if (step === 3){
+    panel(640, 424, 286, 96, '');
+    T('32.2 = 16 × 2', 660, 452, { size:18, bold:true, mono:true, color:C.warn });
+    T('搬运量之比 × 算术速度之比', 660, 476, { size:11.5, color:C.dim });
+    T('16 = 64B ÷ 4B；2 ≈ 向量化后算得更快', 660, 494, { size:11, color:C.dim });
+  }
+}
+
+/* ================= ⑦ 带宽墙与利特尔法则 ================= */
+function sceneBandwidth(t){
+  bg();
+  panel(34, 52, 892, 300, '多核纯读带宽：8 线程之后一点不涨');
+  const thr = [1, 2, 4, 8, 14, 20], rd = [15.84, 26.23, 38.89, 45.58, 44.45, 45.91];
+  const baseY = 330, maxH = 230, bw = 62, gapx = 66, x0 = 96;
+  const prog = clamp(t / 1.6, 0, 1);
+  thr.forEach(function(n, i){
+    const h = rd[i] / 50 * maxH * prog;
+    const x = x0 + i * (bw + gapx);
+    const on = (n === 8);
+    box(x, baseY - h, bw, h, 6, on ? C.good : C.acc, 'rgba(255,255,255,.12)');
+    T(String(n), x + bw / 2, baseY + 20, { size:12, align:'center', color:C.dim, mono:true });
+    T(rd[i].toFixed(1), x + bw / 2, baseY - h - 8, { size:12.5, align:'center', bold:true, mono:true, color: on ? C.good : C.txt });
+  });
+  ctx.strokeStyle = 'rgba(255,200,87,.6)'; ctx.lineWidth = 1.4; ctx.setLineDash([6, 6]);
+  const yl = baseY - 45.58 / 50 * maxH;
+  ctx.beginPath(); ctx.moveTo(x0 - 40, yl); ctx.lineTo(920, yl); ctx.stroke();
+  ctx.setLineDash([]);
+  T('45.58 GB/s —— 这不是硬件的天花板，是这个内核摸到的墙', 500, yl - 10, { size:12, color:C.warn });
+  T('线程数', 500, baseY + 44, { size:11.5, align:'center', color:C.dim });
+
+  panel(34, 368, 892, 154, '带宽不是「单次快」，是「同时在飞的请求多」');
+  const need = 74, have = 26;
+  for (let k = 0; k < need; k++){
+    const x = 200 + ((t * 260 + k * 10) % 640);
+    const y = 412 + (k >= have ? 34 : 0);
+    ctx.beginPath(); ctx.arc(x, y, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = k < have ? C.acc : C.good; ctx.fill();
+  }
+  T('单核：26 条在飞 → 15.84 GB/s', 52, 416, { size:12.5, color:C.acc, mono:true });
+  T('整机：74 条在飞 → 45 GB/s', 52, 452, { size:12.5, color:C.good, mono:true });
+  T('45 GB/s × 105.47 ns ÷ 64 ≈ 74', 200, 500, { size:13, color:C.txt, mono:true, bold:true });
+  T('15.84 × 105.47 ÷ 64 ≈ 26', 480, 500, { size:13, color:C.acc, mono:true });
+  T('差 48 条 → 只能靠加核补齐（3 核 ≈ 78 条）', 660, 500, { size:12.5, color:C.warn });
+}
+
+/* ================= ⑧ 伪共享 ================= */
+function sceneFalseShare(t){
+  bg();
+  const same = (Math.floor(t / 7) % 2) === 0;
+  panel(34, 52, 892, 260, same ? '同一条 line：8 个计数器挤在 64 字节里' : '各自一条 line：alignas(64)，每人独占');
+
+  const cores = 4, cw = 176, gapx = 46, x0 = 52;
+  const owner = Math.floor(t * 2.2) % cores;
+  for (let k = 0; k < cores; k++){
+    const x = x0 + k * (cw + gapx);
+    const on = same && k === owner;
+    box(x, 96, cw, 74, 10, on ? '#2a1a22' : '#16213a', on ? C.bad : 'rgba(255,255,255,.08)');
+    T('核 ' + k, x + cw / 2, 126, { size:13, align:'center', color: on ? C.bad : C.txt, bold:true });
+    T('counter[' + k + ']', x + cw / 2, 150, { size:12, align:'center', color:C.dim, mono:true });
+  }
+
+  if (same){
+    const lx = 190, ly = 196, lw = 580, lh = 40;
+    box(lx, ly, lw, lh, 6, '#16213a', owner >= 0 ? C.bad : C.line);
+    for (let i = 0; i < 8; i++) box(lx + 4 + i * (lw - 8) / 8, ly + 4, (lw - 8) / 8 - 4, lh - 8, 3, '#243354', 'rgba(255,255,255,.06)');
+    T('一条 64 字节 line（8 个计数器）', lx + lw / 2, ly + lh + 20, { size:12, align:'center', color:C.dim });
+    const ox = x0 + owner * (cw + gapx) + cw / 2;
+    arrow(ox, 174, lx + lw / 2, ly - 6, 'rgba(255,107,107,.5)', 1.6);
+    T('所有权在 4 个核之间来回搬 → 每搬一次 ≈ 9 ns', lx + lw / 2, ly - 16, { size:12, align:'center', color:C.bad });
+  } else {
+    for (let k = 0; k < cores; k++){
+      const x = x0 + k * (cw + gapx);
+      box(x + 6, 196, cw - 12, 40, 6, '#16213a', C.good);
+      T('独占 line', x + cw / 2, 222, { size:11.5, align:'center', color:C.good });
+    }
+    T('每人一条 line：不会互相抢，加核越加越快', 480, 262, { size:12, align:'center', color:C.good });
+  }
+
+  panel(34, 330, 892, 192, '实测：ns / 一次自增');
+  const groups = [
+    { n:'同一条 line', c:C.bad, v:[4.58, 9.02, 11.92] },
+    { n:'各自一条 line', c:C.good, v:[4.12, 2.21, 1.57] }
+  ];
+  groups.forEach(function(g, gi){
+    const bx = 96 + gi * 430, baseY = 460;
+    T(g.n, bx, 386, { size:13, bold:true, color:g.c });
+    g.v.forEach(function(v, i){
+      const h = v / 13 * 66;
+      const x = bx + 46 + i * 62;
+      box(x, baseY - h, 34, h, 4, g.c, 'rgba(255,255,255,.1)');
+      T(v.toFixed(2), x + 17, baseY - h - 7, { size:11.5, align:'center', color:C.txt, mono:true });
+      T((i === 0 ? '1' : (i === 1 ? '2' : '4')) + ' 线程', x + 17, baseY + 17, { size:11, align:'center', color:C.dim });
+    });
+  });
+  T('4 线程时：同 line 慢 2.6 倍；各自 line 反而快了 2.6 倍', 480, 508,
+    { size:13, align:'center', color:C.warn, bold:true });
+}
+
+/* ================= ⑨ 并行与加速比 ================= */
+function sceneParallel(t){
+  bg();
+  panel(34, 52, 892, 320, 'N=1024：同一道矩阵乘法，1 线程 vs 8 线程（Gop/s）');
+  const data = [
+    { k:'i-j-k', one:0.42, eight:2.34, up:'5.57×', c:C.bad },
+    { k:'i-k-j', one:11.25, eight:56.46, up:'5.02×', c:C.good },
+    { k:'blocked 64', one:10.13, eight:31.76, up:'3.14×', c:C.acc }
+  ];
+  const baseY = 340, maxH = 200, prog = clamp(t / 1.5, 0, 1);
+  data.forEach(function(d, i){
+    const x = 150 + i * 240;
+    const h1 = d.one / 60 * maxH * prog, h8 = d.eight / 60 * maxH * prog;
+    box(x, baseY - h1, 46, h1, 4, '#2a3450', 'rgba(255,255,255,.12)');
+    box(x + 62, baseY - h8, 46, h8, 4, d.c, 'rgba(255,255,255,.15)');
+    T(d.one.toFixed(2), x + 23, baseY - h1 - 7, { size:11.5, align:'center', color:'#94a7c6', mono:true });
+    T(d.eight.toFixed(2), x + 85, baseY - h8 - 7, { size:12.5, align:'center', color:'#fff', mono:true, bold:true });
+    T(d.k, x + 54, baseY + 20, { size:13, align:'center', color:C.txt, bold:true });
+    T('加速 ' + d.up, x + 54, baseY + 42, { size:12, align:'center', color:C.warn, mono:true });
+  });
+  T('灰 = 1 线程   彩 = 8 线程', 480, 88, { size:11.5, align:'center', color:C.dim });
+
+  panel(34, 388, 892, 134, '这一章真正的结论');
+  T('① 加速比只和自己比：i-j-k 倍率最高（5.57×），绝对值 2.34 Gop/s 却被 56.46 Gop/s 甩开 24 倍。', 52, 420, { size:13, color:'#b9c8de' });
+  T('② 私有瓶颈（延迟/算力）加核有效；共享瓶颈（内存/L3/功耗）加核只是排队。', 52, 446, { size:13, color:'#b9c8de' });
+  T('③ N=4096 时 blocked 反超 2.15 倍（1,499 ms vs 3,225 ms），对 i-k-j 单线程是 11.4 倍。', 52, 472, { size:13, color:C.warn, bold:true });
+  T('④ 慢的 kernel 扩得更好：i-k-j 5.28× 对上 blocked 5.65× —— 单线程已把管子用满的那个，加核只能排队。', 52, 498, { size:12.5, color:C.dim });
+}
+
+/* ================= 场景表 ================= */
+const SCENES = [
+  {
+    title:'① Cache Line', cap:'内存不按 4 字节卖，按一条 64 字节卖。一条 line 装 16 个 int，你用掉几个决定了每次搬运的单价 —— 连续读 0.36 ns，跳 64 字节读 3.73 ns。',
+    chips:['一条 line = 64 B = 16 个 int','连续 → 100%','步长 64 B → 1/16 = 6.25%','Debug 与 Release 差 10 倍'],
+    draw: sceneLine
+  },
+  {
+    title:'② 按行 vs 按列', cap:'4000×4000 的数组，两个循环元素个数完全相同，只改访问顺序，结果差 21.10 倍。按列每读一个元素跨 250 条 line。',
+    chips:['按行 0.253 ns / 15.81 GB/s','按列 5.340 ns / 0.75 GB/s','21.10×','sum 相同 → 差异只来自顺序'],
+    draw: sceneRowCol
+  },
+  {
+    title:'③ 转置与分块', cap:'转置是"写连续、读跳 16384 字节"，所以贵在读端。分块让一个块只占 8 KB、装进 L1，块内反复命中，9.57 倍；但块太小块数爆炸，块太大装不下。',
+    chips:['朴素 8.059 ns → 分块 0.842 ns','9.57×','最优边长 32（19.74 ms）','块内工作集 ≈ 缓存 1/4'],
+    draw: sceneTranspose
+  },
+  {
+    title:'④ 冲突 miss', cap:'工作集只有 8 KB（L1 的 25%）照样会慢。账不是按容量算，是按"每组几个位置"算：64 组 × 12 位置，超过就互踢。下面六步会慢慢讲清楚。',
+    notes:[
+      '<b>先把缓存想成一张桌子：</b>一共 64 张桌子（组），每张桌子 12 个座位（12 路）。一条 64 字节的 line 坐进某一张桌子。',
+      '<b>坐哪张桌子由地址决定：</b>组号 =（地址 ÷ 64）% 64。地址每加 4 KB 就把 64 张桌子走完一圈，所以"+4 KB"等于"回到同一张桌子"。',
+      '<b>A 情况（跳 1024 B）：</b>0 / 1024 / 2048 / 3072 → 组 0 / 16 / 32 / 48。128 条 line 全挤进这 4 张桌子，每张要坐 32 条，只有 12 个座位 → 溢出 20 条，刚搬进来就被踢（LRU），白搬一趟。',
+      '<b>B 情况（跳 1088 B）：</b>1088 ÷ 64 = 17，17 和 64 互质，绕不整圈，所以 128 条平摊到 64 张桌子，每张 2 条 → 一次也不用互踢，三种里最快。',
+      '<b>C 情况（跳 4096 B）：</b>4096 ÷ 64 = 64，64 % 64 = 0 → 全部落在组 0 一张桌子，128 条挤 12 个座位，最难看。',
+      '<b>为什么 A 只比 B 慢 2.6 倍，而不是 10 倍：</b>工作集只有 8 KB，被踢出 L1 的数据全在 L2 里；而且 CPU 同时挂着十几个请求，单次等待被别的等待摊薄了（内存级并行）。',
+      '<b>一句话：</b>容量够 ≠ 不慢。「每组几条」才是那张账单；这也正是后面 GPU 的 bank 冲突要讲的同一件事。'
+    ],
+    chips:['组号 =（地址 ÷ 64）% 64','每组 12 个位置','A=32 / B=2 / C=128 条','代价只有 2.6 倍：L2+MLP 接了'],
+    draw: sceneConflict
+  },
+  {
+    title:'⑤ 延迟阶梯', cap:'指针追逐掐死并行，才量得出裸延迟：L1 1.34 / L2 3.18 / L3 4.56 / 内存 105.47 ns。内存一次往返是 L1 的 79 倍。',
+    chips:['1.34 / 3.18 / 4.56 / 105.47 ns','64 KB 溢出 25% → 1.96 ns','8 MB 55.69 ns：暂未定论'],
+    draw: sceneLatency
+  },
+  {
+    title:'⑥ 矩阵乘法三种循环', cap:'同一份代码，只改"谁在最内层"，差 32.2 倍。下面五步从"内存长什么样"讲到"为什么是 32 倍而不是 16 倍"。',
+    notes:[
+      '<b>先记一个事实：</b>矩阵按行存放。A 的第 i 行、C 的第 i 行都是 N 个连续的 int；N=1024 时一行 = 4096 字节 = 64 条 line。而 B 的第 j 列，是散在 1024 行里的 1024 个数，两两相隔 4096 字节。',
+      '<b>i-j-k（教科书写法）：</b>算 C[i][j] 时最内层循环是 k，所以每乘加一次，就要读 B[k+1][j]。地址一下子跳 4096 字节 —— 换了一条新 line，却只从里面取 4 个字节，剩下 60 个字节白搬。',
+      '<b>i-k-j（交换 j 和 k）：</b>把 j 提到最内层。这时 B[k] 这一整行变成"从头到尾连续读"，一条 64 字节的 line 全部用上；C 的一行（4 KB）留在 L1 里反复累加；A[i][k] 只读一次，存进寄存器用 1024 遍。',
+      '<b>为什么是 32.2 倍，而不是 16 倍：</b>16 倍是"搬运量之比"（64 字节 vs 4 字节）。但 i-j-k 撞的是<b>延迟墙</b>（0.37 Gop/s，每步都在等一条新 line），i-k-j 撞的是<b>算力墙</b>（12.01 Gop/s，已向量化）。倍数 = 搬运量之比 × 算术速度之比 ≈ 16 × 2。',
+      '<b>还有一个坑：</b>如果内层写成 <code>C[i*N+j] += a * B[k*N+j]</code> 每次重算下标，编译器就不做向量化，i-k-j 会从 0.083 退化到 0.258 ns —— 差的这 3 倍是编译器，不是缓存。',
+      '<b>blocked 什么时候上：</b>64 分块是在 i-k-j 之上再切一层，让 B 的跳跃范围缩进块内。但 N=1024 时三块数据只有 12 KB，本来就装得下 L1，分块只是多付开销（慢 1.32 倍）。<b>装不下才分块。</b>',
+      '<b>一句话顺序：</b>先消灭跳读（换循环顺序）→ 再看装不装得下（装不下才分块）。'
+    ],
+    chips:['i-j-k 2.683 ns → i-k-j 0.083 ns','32.2×','倍数 = 搬运量之比 × 算术速度之比','写法不对，向量化就没了'],
+    draw: sceneMatmul
+  },
+  {
+    title:'⑦ 带宽墙与利特尔法则', cap:'单核只有 26 条 line 在飞，所以只能 15.84 GB/s；整机要 74 条才喂得饱 45 GB/s —— 差的 48 条只能靠加核。',
+    chips:['15.84 → 45.58 GB/s（8 线程封顶）','74 = 45 × 105.47 ÷ 64','26 = 15.84 × 105.47 ÷ 64','45 GB/s 不是硬件天花板'],
+    draw: sceneBandwidth
+  },
+  {
+    title:'⑧ 伪共享', cap:'数据没共享，line 被共享了。一条 line 同一时刻只能有一个主人，4 个核轮流抢它，每次约 9 ns —— 比 L2 贵，比内存便宜一个数量级。',
+    chips:['同 line 4 线程 11.92 ns','各自 line 4 线程 1.57 ns','抢一次 line ≈ 9 ns','账是按 64 B 算的'],
+    draw: sceneFalseShare
+  },
+  {
+    title:'⑨ 并行与加速比', cap:'i-j-k 的加速比最高（5.57×），绝对值却只有 2.34 Gop/s。加速比是自己比自己 —— 私有瓶颈加核有效，共享瓶颈加核只是排队。',
+    chips:['2.34 / 56.46 / 31.76 Gop/s','5.57× / 5.02× / 3.14×','N=4096 时 blocked 反超 2.15×','加速比 ≠ 快'],
+    draw: sceneParallel
+  }
+];
+
+/* ================= 驱动 ================= */
+const nav = document.getElementById('nav');
+let idx = 0, t = 0, playing = true, last = 0;
+
+SCENES.forEach(function(s, k){
+  const b = document.createElement('button');
+  b.textContent = s.title;
+  b.addEventListener('click', function(){ select(k); });
+  nav.appendChild(b);
+});
+
+function select(k){
+  idx = k; t = 0;
+  Array.prototype.forEach.call(nav.children, function(el, i){ el.classList.toggle('on', i === k); });
+  document.getElementById('capTitle').textContent = SCENES[k].title;
+  document.getElementById('capText').textContent = SCENES[k].cap;
+  document.getElementById('chips').innerHTML = SCENES[k].chips.map(function(c){ return '<span>' + c + '</span>'; }).join('');
+  const notes = SCENES[k].notes || [];
+  document.getElementById('notes').innerHTML = notes.map(function(n){ return '<li>' + n + '</li>'; }).join('');
+}
+
+function frame(now){
+  const dt = last ? (now - last) / 1000 : 0;
+  last = now;
+  if (playing) t += dt;
+  SCENES[idx].draw(t);
+  requestAnimationFrame(frame);
+}
+
+document.getElementById('pp').addEventListener('click', function(){
+  playing = !playing;
+  this.textContent = playing ? '暂停' : '继续';
+});
+document.getElementById('next').addEventListener('click', function(){ select((idx + 1) % SCENES.length); });
+window.addEventListener('keydown', function(e){
+  if (e.key === 'ArrowRight'){ select((idx + 1) % SCENES.length); }
+  if (e.key === 'ArrowLeft'){ select((idx + SCENES.length - 1) % SCENES.length); }
+  if (e.key === ' '){ e.preventDefault(); document.getElementById('pp').click(); }
+});
+
+select(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+

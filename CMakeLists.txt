@@ -3,7 +3,13 @@ project(c)
 
 set(CMAKE_CXX_STANDARD 20)
 
-add_compile_options("/utf-8")
+# ---- CUDA（第 10 章起）----
+# RTX 4060 Laptop = Ada / sm_89；CUDA 工具链 12.4
+set(CMAKE_CUDA_ARCHITECTURES 89)
+enable_language(CUDA)
+set(CMAKE_CUDA_STANDARD 17)
+
+add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 add_executable(c aaa.c)
 add_executable(ca cache_stride.cpp)
 add_executable(cas matrix_scan.cpp)
@@ -20,3 +26,11 @@ add_executable(matmul_fp matmul_fp.cpp)
 add_executable(bw_threads bandwidth_threads.cpp)
 add_executable(false_sharing false_sharing.cpp)
 add_executable(mm_threads matmul_parallel.cpp)
+
+# ---- GPU 章 ----
+add_executable(gpu_info gpu_info.cu)
+add_executable(gpu_bw gpu_bandwidth.cu)
+
+add_executable(gpu_coalesce gpu_coalesce.cu)
+add_executable(gpu_latency gpu_latency.cu)
+add_executable(gpu_occupancy gpu_occupancy.cu)

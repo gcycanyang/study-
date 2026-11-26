@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>GPU 结构层级动画：线程 → warp → block → SM → 整卡</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#151b23; --line:#243040;
+    --cyan:#35d6e6; --amber:#f2b544; --green:#4ade80; --red:#f0705a;
+    --txt:#d8e0ea; --dim:#8a97a8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font-family:"Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,sans-serif}
+  .wrap{max-width:1020px;margin:0 auto;padding:18px 20px 40px}
+  .hd{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:10px}
+  .hd h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.5px}
+  .hd span{font-size:12px;color:var(--dim)}
+  .nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+  .nav button{background:var(--panel);border:1px solid var(--line);color:var(--dim);
+       padding:6px 11px;border-radius:999px;font-size:12px;cursor:pointer;
+       font-family:inherit;transition:.15s}
+  .nav button:hover{border-color:var(--cyan);color:var(--txt)}
+  .nav button.on{background:rgba(53,214,230,.14);border-color:var(--cyan);color:var(--cyan)}
+  .stage{position:relative;margin-top:6px}
+  canvas{width:100%;background:#0a0e14;border:1px solid var(--line);border-radius:12px;display:block}
+  .hdr{position:absolute;left:18px;top:14px;pointer-events:none;max-width:760px}
+  .hdr .n{font-size:12px;color:var(--amber);letter-spacing:1px}
+  .hdr .t{font-size:19px;font-weight:600;margin-top:3px;color:#fff}
+  .hdr .s{font-size:13px;color:var(--dim);margin-top:5px;line-height:1.5}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:10px}
+  .ctrl button{background:var(--panel);border:1px solid var(--line);color:var(--txt);
+       width:34px;height:30px;border-radius:8px;cursor:pointer;font-size:13px;font-family:inherit}
+  .ctrl button:hover{border-color:var(--cyan)}
+  .bar{flex:1;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--cyan);width:0;transition:width .3s}
+  .cnt{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chip{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+        padding:7px 11px;font-size:12px;color:var(--dim)}
+  .chip b{color:var(--cyan);font-weight:600;font-variant-numeric:tabular-nums}
+  .notes{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+         margin-top:14px;padding:16px 18px}
+  .notes h3{font-size:13px;color:var(--amber);margin:0 0 10px;font-weight:600;letter-spacing:.5px}
+  .notes li{font-size:13px;line-height:1.75;color:var(--txt);margin:0 0 9px;
+       list-style:none;padding-left:16px;position:relative}
+  .notes li:before{content:"·";position:absolute;left:4px;color:var(--cyan)}
+  .notes li b{color:#fff}
+  .notes li code{background:#0a0e14;border:1px solid var(--line);border-radius:4px;
+        padding:1px 5px;font-size:12px;color:var(--amber);font-variant-numeric:tabular-nums}
+  .tip{font-size:12px;color:var(--dim);margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hd"><h1>GPU 结构层级：线程 → warp → block → SM → 整卡</h1>
+    <span>RTX 4060 Laptop · CC 8.9 · 24 SM</span></div>
+
+  <div class="nav" id="nav"></div>
+
+  <div class="stage">
+    <canvas id="cv" width="960" height="540"></canvas>
+    <div class="hdr"><div class="n" id="hn"></div><div class="t" id="ht"></div><div class="s" id="hs"></div></div>
+  </div>
+
+  <div class="ctrl">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="bar"><i id="prog"></i></div>
+    <div class="cnt" id="cnt">1 / 7</div>
+  </div>
+
+  <div class="chips" id="chips"></div>
+  <div class="notes"><h3>这一页在讲什么</h3><ul id="notes"></ul>
+    <div class="tip">空格 = 暂停 / 继续　← → = 切步骤　点上方标签直接跳</div></div>
+</div>
+
+<script>
+/* ============================================================
+   GPU 结构层级动画 —— 七步
+   数字全部来自这张卡的实测：24 SM / 48 warp 每 SM / 1536 线程 / 1152 warp
+   ============================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+
+const CY = '#35d6e6', AM = '#f2b544', GR = '#4ade80', RD = '#f0705a';
+const T1 = '#d8e0ea', T2 = '#8a97a8';
+const BG = '#0a0e14';
+
+/* ---------- 小工具 ---------- */
+function box(x,y,w,h,{fill,stroke,lw=1,r=4,a=1}={}){
+  ctx.save(); ctx.globalAlpha = a;
+  if(fill){ ctx.fillStyle = fill; rr(x,y,w,h,r); ctx.fill(); }
+  if(stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = lw; rr(x,y,w,h,r); ctx.stroke(); }
+  ctx.restore();
+}
+function rr(x,y,w,h,r){
+  r = Math.min(r, w/2, h/2);
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function label(txt,x,y,{size=12,color=T2,align='left',weight='400',a=1}={}){
+  ctx.save(); ctx.globalAlpha=a; ctx.fillStyle=color;
+  ctx.font = weight+' '+size+'px "Noto Sans SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = align; ctx.textBaseline='alphabetic';
+  ctx.fillText(txt,x,y); ctx.restore();
+}
+function line(x1,y1,x2,y2,{color=CY,w=1,dash=null,a=1}={}){
+  ctx.save(); ctx.globalAlpha=a; ctx.strokeStyle=color; ctx.lineWidth=w;
+  if(dash) ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); ctx.restore();
+}
+function arrow(x1,y1,x2,y2,{color=CY,w=1.4,a=1}={}){
+  line(x1,y1,x2,y2,{color,w,a});
+  const ang = Math.atan2(y2-y1,x2-x1);
+  ctx.save(); ctx.globalAlpha=a; ctx.strokeStyle=color; ctx.lineWidth=w;
+  ctx.beginPath();
+  ctx.moveTo(x2,y2);
+  ctx.lineTo(x2-8*Math.cos(ang-0.4), y2-8*Math.sin(ang-0.4));
+  ctx.moveTo(x2,y2);
+  ctx.lineTo(x2-8*Math.cos(ang+0.4), y2-8*Math.sin(ang+0.4));
+  ctx.stroke(); ctx.restore();
+}
+/* 一格"线程" */
+function threadCell(x,y,w,h,{on=false,idx=null}={}){
+  box(x,y,w,h,{fill: on?'rgba(53,214,230,.55)':'rgba(53,214,230,.13)',
+               stroke: on?CY:'#2b4450', lw:on?1.4:1, r:2});
+  if(idx!==null && w>=17) label(String(idx), x+w/2, y+h/2+3.5, {size:8, color:T2, align:'center'});
+}
+
+/* ---------- 每一步：标题 + 说明 + 画法 + chips + 长文 ---------- */
+const STEPS = [
+
+/* ① 一个线程 ------------------------------------------------ */
+{
+  t:'① 一个线程（thread）= 一个干活的工人',
+  s:'它只做一件事：读一个 int，累加。你的 kernel 里就是 a[i*的步长] 这一下。',
+  chips:[['线程里发生什么','读 4 字节 → 加进 s'],['调度的最小单位','不是线程，是 warp']],
+  notes:[
+    '一个<b>线程</b>（thread，GPU 上真正执行指令的最小个体）在矩阵乘法里只负责算一个点、读一个数。',
+    '你的 <code>gpu_coalesce</code> 里，一个线程干的事就一行：<code>s += a[i*stride]</code>，读 4 个字节、加一次。',
+    '但<b>GPU 从来不让线程单独跑</b>。它把 32 个线程绑成一束，一束一束地发指令 —— 这就是下一步的 warp。',
+    '<b>关键</b>：所以问"GPU 有多少线程"没意义，要问"有多少 warp"，因为调度器只认 warp。'
+  ],
+  draw(t){
+    const cx=430, cy=250, w=140, h=110;
+    box(cx-w/2-6, cy-h/2-6, w+12, h+12, {stroke:'#2b4450', lw:1.4, r:8});
+    threadCell(cx-w/2+10, cy-h/2+14, w-20, 34, {on:true});
+    label('线程 #0', cx, cy-h/2+2, {size:11, color:T1, align:'center'});
+    label('s += a[i]', cx, cy+22, {size:13, color:AM, align:'center'});
+    label('读 4 字节', cx, cy+44, {size:11, color:T2, align:'center'});
+
+    line(300, 250, 220, 250, {color:'#2b4450'});
+    label('一个工人', 210, 246, {size:12, color:T2, align:'right'});
+    label('1 个线程 = 1 个工人', 460, 400, {size:13, color:CY, align:'center', weight:'600'});
+    label('它很慢：一次只能读 4 字节 —— 但下面会看到，32 个一起读', 460, 424, {size:12, color:T2, align:'center'});
+    label('你启动的每个线程，都长这样', 460, 444, {size:11, color:'#5b6b7d', align:'center'});
+  }
+},
+
+/* ② 32 线程 = 1 warp --------------------------------------- */
+{
+  t:'② 32 个线程 = 1 个 warp（线程束）—— 同进同出的班',
+  s:'一个 warp 里的 32 个线程共享一条指令：同一拍一起读、一起加。所以它一次能发 32 个地址。',
+  chips:[['warp 里几个线程','32（硬件写死）'],['一个 warp 一条 load','32 地址同时发'],['地址连续时','128 B = 4 个扇区']],
+  notes:[
+    '<b>warp</b>（线程束，GPU 硬件规定的 32 个线程的打包单位）是 GPU 最关键的概念。32 不是可调的，是芯片里写死的。',
+    '一束里有 32 个线程，它们<b>执行同一条指令</b>（这叫作 SIMT，单指令多线程），只是各自的操作数不同。',
+    '所以你写 <code>s += a[i*stride]</code>，硬件实际发的是一条"读"指令，<b>带 32 个地址</b>。这 32 个地址连不连续，决定了这一下要搬多少字节 —— 这就是第 11 章 coalescing 的全部秘密。',
+    '地址连续（stride=1）：32 个 int = 128 字节 = 4 个扇区 → 全用上，100%。',
+    '地址散开（stride=8 以上）：32 个地址落到 32 个扇区 → 搬 1024 字节、只用 128 字节 → 8 倍浪费。',
+    '<b>为什么非要打包 32 个？</b> 因为芯片里一条 32 B 的取数通路只够喂一小撮数据；把 32 个人对齐，才能一次把通路灌满。'
+  ],
+  draw(t){
+    const n=32, cw=22, gap=3, x0=120, y=290;
+    label('1 个 warp = 32 个线程（编号 0 ~ 31）', x0, 250, {size:13, color:CY, weight:'600'});
+    for(let i=0;i<n;i++){
+      const x = x0 + i*(cw+gap);
+      threadCell(x, y, cw, 40, {on: true, idx:i});
+    }
+    box(x0-10, y-12, n*(cw+gap)+6, 64, {stroke:CY, lw:1.6, r:8, fill:'rgba(53,214,230,.05)'});
+    label('warp', x0-10, y+72, {size:12, color:CY, weight:'600'});
+
+    const y2 = 400;
+    label('一条指令，32 个地址一起发：', 120, y2-12, {size:12, color:T1});
+    for(let i=0;i<n;i++){
+      const x = 120 + i*24;
+      line(x, y2, x, y2+26, {color:'rgba(53,214,230,.45)', w:1});
+    }
+    box(112, y2+26, n*24+6, 12, {fill:'rgba(242,181,68,.25)', stroke:AM, lw:1, r:3});
+    label('连续 → 128 字节 = 4 个 32 B 扇区（全用上）', 120, y2+54, {size:11, color:AM});
+
+    label('同一个 warp 的 32 个线程，永远一起领指令、一起执行', 480, 520, {size:12, color:T2, align:'center'});
+  }
+},
+
+/* ③ 256 线程 = 1 block ------------------------------------- */
+{
+  t:'③ 8 个 warp = 1 个 block（线程块）—— 你代码里的 block=256',
+  s:'block 是"申请资源"的单位：你写 256，就是让 8 个 warp 绑在一起上工，共享同一块共享内存。',
+  chips:[['你的写法','block=256 → 8 warp'],['block 是资源单位','共享内存按 block 分'],['block 是排队单位','一次只能装整数个']],
+  notes:[
+    '<b>block</b>（线程块）是你在 <code>&lt;&lt;&lt;blocks, block&gt;&gt;&gt;</code> 里写的第二个数字，也就是每个 block 有多少线程。',
+    '它是<b>申请资源的单位</b>：共享内存（shared memory，GPU 上速度接近 L1 的小仓库，100 KB 每 SM）、寄存器，都按 block 整块发放。',
+    '256 线程 = <code>256 ÷ 32 = 8</code> 个 warp。这个除法必须整除 —— 所以 block 大小永远取 32 的倍数，取 100 会白浪费。',
+    '它是<b>排队单位</b>：硬件不会把一个 block 拆到两个 SM 上去跑，一个 block 只进一个 SM。这就引出下一步的"能装几个"。',
+    '<b>block 大小怎么选</b>：太小时 warp 数不够、藏不住延迟；太大时一个 SM 装不下几个、余数会浪费。256 是通常的甜点区。'
+  ],
+  draw(t){
+    const x0=90, y0=230, cw=17, gap=2, rows=8, cols=32;
+    box(x0-14, y0-14, cols*(cw+gap)+8, rows*(13+gap)+8, {stroke:AM, lw:1.6, r:8, fill:'rgba(242,181,68,.05)'});
+    for(let r=0;r<rows;r++){
+      for(let c=0;c<cols;c++){
+        threadCell(x0+c*(cw+gap), y0+r*15, cw, 12, {on: (r%1===0 && c<1) ? false : false});
+      }
+      label('warp '+r, x0-20, y0+r*15+9, {size:9, color:T2, align:'right'});
+    }
+    label('block = 256 线程 = 8 warp', x0-14, y0-22, {size:13, color:AM, weight:'600'});
+
+    const px = 690;
+    line(x0+cols*(cw+gap)+10, 300, px-30, 300, {color:'#2b4450', dash:[4,4]});
+    label('1024', px, 250, {size:26, color:T1, align:'left', weight:'700'});
+    label('÷ 32', px+64, 250, {size:16, color:T2, align:'left'});
+    label('= 32 warp', px, 288, {size:14, color:AM});
+    label('任何 block 的线程数', px, 190, {size:11, color:T2});
+    label('都得是 32 的整数倍', px, 206, {size:11, color:T2});
+    label('block 上限 1024 线程', px, 320, {size:11, color:T2});
+    label('（再大就编不过）', px, 336, {size:11, color:'#5b6b7d'});
+  }
+},
+
+/* ④ 48 warp / 1536 线程 = 1 SM ---------------------------- */
+{
+  t:'④ 一个 SM 最多装 48 warp（1536 线程）—— 一间车间',
+  s:'SM（流多处理器）才是真正干活的车间：它一次最多容纳 6 个 256 线程的 block，多了排队等。',
+  chips:[['每 SM 线程上限','1536'],['每 SM warp 上限','48'],['block=256 →','刚好 6 个装满'],['block=1024 →','只装得下 1 个（2/3）']],
+  notes:[
+    '<b>SM</b>（Streaming Multiprocessor，流多处理器）是 GPU 的真正计算单元，里面有调度器、寄存器堆、共享内存、几十个执行单元。一张卡有多少 SM，才是“这张卡有多少个车间”。',
+    '这张卡每个 SM 的硬账：<b>1536 线程 = 48 warp</b>、共享内存 100 KB、每个 block 最多 1024 线程、每个 block 最多 48 KB 共享内存。',
+    '于是 256 线程的 block：<code>1536 ÷ 256 = 6</code> 个，刚好装满，一点不剩。',
+    '如果改成 block=1024：<code>1536 ÷ 1024 = 1.5</code>，硬件只装 1 个 block = 1024 线程 = 32 warp，<b>48 个坑只用了 32 个</b>，占用率（occupancy，坑的使用率）掉到 2/3 —— 这就是第 10 章里 block=1024 带宽掉到 225 GB/s 的根因。',
+    '<b>注意“最多”两个字</b>：48 warp 是上限，实际能装几个还受寄存器、共享内存限制。你这章的内核很简单，所以能吃满 48。'
+  ],
+  draw(t){
+    const x0=88, y0=126, w=568, h=352;
+    box(x0,y0,w,h,{stroke:GR, lw:1.8, r:12, fill:'rgba(74,222,128,.05)'});
+    label('一个 SM（流多处理器）= 一间车间', x0+16, y0-8, {size:13, color:GR, weight:'600'});
+    label('上限：48 warp / 1536 线程', x0+w, y0-8, {size:11, color:T2, align:'right'});
+
+    const tw=168, th=124, gx=12, gy=16;
+    for(let b=0;b<6;b++){
+      const c=b%3, r=Math.floor(b/3);
+      const bx=x0+20+c*(tw+gx), by=y0+30+r*(th+gy);
+      box(bx,by,tw,th,{stroke:'rgba(242,181,68,.45)', lw:1, r:6});
+      label('block '+b, bx+8, by+14, {size:10, color:AM});
+      label('8 warp', bx+tw-8, by+14, {size:9, color:T2, align:'right'});
+      for(let k=0;k<8;k++){
+        const wy=by+22+k*12;
+        box(bx+8, wy, tw-16, 9, {fill:'rgba(53,214,230,.22)', stroke:'rgba(53,214,230,.45)', lw:1, r:2});
+        label('32', bx+tw-14, wy+7, {size:7, color:'#6d8296', align:'right'});
+      }
+    }
+    label('6 个 block × 256 = 1536 线程 = 48 warp，一个 SM 刚好装满', x0+20, y0+h-10, {size:11, color:GR});
+
+    const px=700;
+    label('每 SM 的硬账', px, 152, {size:13, color:GR, weight:'600'});
+    const rows = [['线程上限','1536'],['warp 上限','48'],['共享内存','100 KB'],
+                  ['单 block 线程','≤ 1024'],['单 block 共享内存','≤ 48 KB']];
+    rows.forEach((r,i)=>{
+      label(r[0], px, 186+i*30, {size:12, color:T2});
+      label(r[1], px+150, 186+i*30, {size:12, color:T1, align:'right', weight:'600'});
+    });
+
+    box(px-10, 344, 232, 84, {fill:'rgba(53,214,230,.08)', stroke:CY, lw:1, r:8});
+    label('256 × 6 = 1536 ✓ 刚好装满', px+4, 368, {size:12, color:CY, weight:'600'});
+    label('1024 × 1 = 1024 ✗ 只用 2/3', px+4, 392, {size:12, color:RD, weight:'600'});
+    label('这就是 block=1024 掉速的原因', px+4, 414, {size:11, color:T2});
+  }
+},
+
+/* ⑤ 24 SM = 整卡 1152 warp -------------------------------- */
+{
+  t:'⑤ 24 个 SM = 整卡 1152 warp（36864 线程）',
+  s:'你的 4060 Laptop 有 24 个 SM。24 × 48 = 1152 个 warp 同时在飞 —— 这是"一次能同时干活"的真实上限。',
+  chips:[['SM 个数','24'],['warp 总量','1152'],['线程总量','36864'],['≈ 需求 339 warp 的','3.4 倍']],
+  notes:[
+    '把车间数出来：这张卡 <b>24 个 SM</b>。整卡同时能跑的 warp = <code>24 × 48 = 1152</code>，线程 = <code>1152 × 32 = 36,864</code>。',
+    '<b>这个数就是"一次能同时干活"的天花板</b>。你启动再多的 block（比如 8192 个），同一瞬间也只有 1152 个 warp 在真跑，其余排队。',
+    '回头看第 12 章那道题：藏住延迟需要 <b>339 个 warp</b>（5425 扇区 ÷ 16）。<code>1152 ÷ 339 ≈ 3.4</code> —— 也就是说这张卡只要用掉 29% 的 warp 就能把 248 GB/s 喂满，余量很足。',
+    '<b>反过来想 CPU</b>：i5 只有 20 个线程，要维持 74 条 line 在飞，得靠乱序执行窗口硬挤、每个核同时挂好几个 load。GPU 不挤，它直接摆 1152 个 warp 在那儿等。'
+  ],
+  draw(t){
+    const cols=6, rows=4, s=88, gap=14, x0=110, y0=120;
+    for(let i=0;i<24;i++){
+      const c=i%cols, r=Math.floor(i/cols);
+      const x=x0+c*(s+gap), y=y0+r*(s+gap-24);
+      box(x,y,s,s-30,{fill:'rgba(74,222,128,.10)', stroke:GR, lw:1.2, r:8});
+      label('SM '+i, x+8, y+18, {size:10, color:T2});
+      label('48 warp', x+s-8, y+s-50, {size:12, color:GR, align:'right', weight:'700'});
+      label('1536', x+s-8, y+s-34, {size:9, color:T2, align:'right'});
+    }
+    const px=720;
+    label('24 × 48', px, 170, {size:20, color:T1, weight:'700'});
+    label('= 1152 warp', px, 208, {size:20, color:CY, weight:'700'});
+    label('= 36,864 线程同时在跑', px, 232, {size:12, color:T2});
+    arrow(px-4, 250, px+210, 250, {color:CY, w:1.2});
+
+    label('需要 339 warp 就能喂满带宽', px, 292, {size:12, color:T1});
+    const bw=210, f=339/1152;
+    box(px, 302, bw, 16, {fill:'#1b242e', stroke:'#2b4450', lw:1, r:8});
+    box(px, 302, bw*f, 16, {fill:CY, stroke:CY, lw:1, r:8});
+    label('29%', px+bw*f+8, 314, {size:11, color:CY});
+    label('楼层高度 = warp 数，只用三分之一就够', px, 342, {size:11, color:T2});
+  }
+},
+
+/* ⑥ 8192 个 block 怎么排队 ------------------------------- */
+{
+  t:'⑥ 你启动 8192 个 block，硬件一次只装 144 个',
+  s:'24 SM × 每 SM 6 个 block = 144 个 block 同时在跑；8192 ÷ 144 ≈ 57 波（wave）走完一轮。',
+  chips:[['同时在线 block','24 × 6 = 144'],['你启动了','8192 个'],['要过几波','≈ 57 波'],['同时在线 warp','144 × 8 = 1152']],
+  notes:[
+    '你写 <code>k_strided &lt;&lt;&lt;8192, 256&gt;&gt;&gt;</code>，听起来是 8192 个 block 一起跑。其实不是。',
+    '硬件一次只装得下 <b>24 SM × 6 block = 144 个 block</b>（= 1152 warp，正好对上一步）。',
+    '剩下的 <b>8048 个 block 在队列里排队</b>，前面的一批退了，后面的补进来。这样一批一批地过，叫 <b>波（wave）</b>；<code>8192 ÷ 144 ≈ 56.9</code>，约 57 波。',
+    '<b>这解释了第 10 章的怪现象</b>：block 数从 512 加到 65536，带宽只在 512（131,072 线程）时就已经吃饱了 —— 因为 512 个 block 已经远超 144 的同时上限，足以把 1152 warp 全部填满。再加就是纯排队，不涨吞吐。',
+    '<b>反向的坑</b>：如果你只启动 64 个 block，只有 512 warp 在跑（不到 1152 的一半），带宽自然上不去 —— 线程太少，藏不住延迟。'
+  ],
+  draw(t){
+    label('block 队列（共 8192 个）', 100, 130, {size:12, color:T2});
+    const bx=100, by=142, bw=560, bh=64;
+    box(bx,by,bw,bh,{fill:'#111820', stroke:'#2b4450', lw:1, r:8});
+    const n=96, cw=bw/n-1;
+    for(let i=0;i<n;i++){
+      const x=bx+4+i*(cw+1);
+      const live = i < 18;              /* 前 18 格代表"正在跑"的 144 个 */
+      box(x, by+8, cw, bh-16, {fill: live?'rgba(53,214,230,.55)':'rgba(53,214,230,.09)',
+        stroke: live?CY:'#22323f', lw:1, r:2});
+    }
+    label('正在跑：144 个 block = 1152 warp', bx, by+bh+20, {size:12, color:CY, weight:'600'});
+    label('排队：其余 8048 个', bx+bw, by+bh+20, {size:12, color:T2, align:'right'});
+
+    arrow(bx+60, by+bh+30, bx+60, by+bh+52, {color:CY, w:1.2});
+    label('一波退出 → 下一波补进来', bx+70, by+bh+48, {size:11, color:T2});
+
+    const px=100, py=300;
+    label('一个波（wave）里发生什么', px, py, {size:13, color:AM, weight:'600'});
+    const steps = [
+      ['144 个 block 同时上工', GR],
+      ['每个 block 8 个 warp → 1152 warp', GR],
+      ['每个 warp 读一次 = 16 个扇区（float4）', CY],
+      ['一共 1152 × 16 = 18,432 扇区在飞', CY],
+      ['远超需要 5,425 → 带宽吃满 248 GB/s', AM],
+    ];
+    steps.forEach((s,i)=>{
+      box(px, py+18+i*30, 520, 24, {fill:'rgba(255,255,255,.02)', stroke:'#22323f', lw:1, r:4});
+      label(s[0], px+12, py+35+i*30, {size:12, color:s[1]});
+    });
+    label('57 波之后，8192 个 block 全部过完 = kernel 结束', px, py+180, {size:12, color:T1});
+  }
+},
+
+/* ⑦ 为什么"要多开 warp" ---------------------------------- */
+{
+  t:'⑦ 关键推论：warp 是免费的并行度（Parallelism）',
+  s:'一个 warp 去读数就卡在显存里等 700 ns；调度器不用保存现场，直接换下一个 warp 上工。',
+  chips:[['显存延迟（假设）','~700 ns'],['藏住它需要','339 warp'],['置换成本','≈ 0'],['CPU 那边','只有 20 线程']],
+  notes:[
+    '这是整个 GPU 段的核心逻辑：<b>延迟没法让单个 warp 变快，只能让别人替你干活</b>。',
+    '一个 warp 发出读请求，数据要 700 ns 才回来。这 700 ns 里它什么也干不了。<b>但调度器的切换是硬件级的、不用存寄存器</b>（寄存器和状态本来就物理分开存储），所以它可以立刻换成另一个 warp 去发请求。',
+    '于是：<b>warp 越多 → 同一时间在飞的请求越多 → 越不容易断流</b>。这就是 5,425 扇区 / 339 warp 那道题的实际含义。',
+    '对照 CPU：CPU 只有 20 个线程，切换要进内核、要存寄存器、要猜分支，代价几十到上百个周期。所以 CPU 靠<b>乱序执行（out-of-order）</b>在单个线程内部挖并行度，GPU 靠<b>海量 warp</b>在外部堆并行度。两条完全相反的路线。',
+    '<b>这就是为什么"占用率（occupancy）"是 GPU 的头号指标</b>：坑填得越满，越有机会藏住延迟；坑空着，带宽就浪费了。'
+  ],
+  draw(t){
+    /* 左：一个 warp 卡住 */
+    label('单个 warp 的 700 ns', 80, 150, {size:13, color:RD, weight:'600'});
+    box(80, 162, 300, 34, {fill:'rgba(240,112,90,.16)', stroke:RD, lw:1.2, r:6});
+    label('发请求 → 等 700 ns → 什么也干不了', 92, 184, {size:11, color:RD});
+    label('一个 warp 时：带宽利用率 ≈ 1/50', 80, 218, {size:11, color:T2});
+
+    /* 右：多 warp 交替 */
+    label('1152 个 warp 轮转', 430, 150, {size:13, color:GR, weight:'600'});
+    for(let i=0;i<12;i++){
+      const x=430+i*44, y=162;
+      box(x, y, 38, 34, {fill:'rgba(74,222,128,.18)', stroke:GR, lw:1, r:4});
+      label('w'+i, x+19, y+22, {size:9, color:T2, align:'center'});
+    }
+    label('… 共 1152 个，永远有下一个可以上工', 430, 214, {size:11, color:GR});
+
+    /* 时间轴 */
+    const ty=300, tx0=80, tw=800;
+    label('时间轴（一个 SM 里 48 个 warp 的交替）', tx0, ty-14, {size:12, color:T2});
+    const cols=12;
+    for(let i=0;i<48;i++){
+      const c=i%cols, r=Math.floor(i/cols);
+      const x=tx0+c*(tw/cols), y=ty+r*14;
+      const w=tw/cols-3;
+      box(x, y, w, 10, {fill: i<40 ? 'rgba(53,214,230,.30)' : 'rgba(53,214,230,.12)',
+        stroke:'rgba(53,214,230,.35)', lw:1, r:2});
+      if(i===0) label('发请求', x+4, y+8, {size:8, color:T1});
+    }
+    label('每个 warp 都在等，但没有一个 SM 是闲着的 —— 这就是延迟隐藏', tx0, ty+8*14+18, {size:12, color:AM});
+
+    /* 结论条 */
+    box(80, 470, 800, 44, {fill:'rgba(53,214,230,.10)', stroke:CY, lw:1.2, r:8});
+    label('要藏住 700 ns × 248 GB/s：需要 5,425 个扇区在飞 = 339 warp  = 这张卡的 29%', 
+          96, 497, {size:13, color:CY, weight:'600'});
+  }
+}
+];
+
+/* ---------- 播放控制 ---------- */
+let cur = 0, playing = true, t0 = performance.now(), pausedAt = 0;
+
+const nav = document.getElementById('nav');
+STEPS.forEach((s,i)=>{
+  const b = document.createElement('button');
+  b.textContent = (i+1) + '. ' + s.t.replace(/^[①-⑦]\s*/,'').split('（')[0].split('——')[0].trim();
+  b.onclick = ()=> go(i, true);
+  nav.appendChild(b);
+});
+
+function go(i, stop){
+  cur = Math.max(0, Math.min(STEPS.length-1, i));
+  if(stop){ playing = false; pausedAt = performance.now(); }
+  t0 = performance.now();
+  [...nav.children].forEach((b,k)=> b.classList.toggle('on', k===cur));
+  document.getElementById('hn').textContent = '第 ' + (cur+1) + ' / 7 步';
+  document.getElementById('ht').textContent = STEPS[cur].t;
+  document.getElementById('hs').textContent = STEPS[cur].s;
+  document.getElementById('cnt').textContent = (cur+1) + ' / 7';
+  document.getElementById('prog').style.width = ((cur+1)/STEPS.length*100) + '%';
+  document.getElementById('chips').innerHTML =
+    STEPS[cur].chips.map(c=>`<div class="chip"><span>${c[0]}</span> <b>${c[1]}</b></div>`).join('');
+  document.getElementById('notes').innerHTML =
+    STEPS[cur].notes.map(n=>`<li><span>${n}</span></li>`).join('');
+}
+
+document.getElementById('prev').onclick = ()=> go(cur-1, true);
+document.getElementById('next').onclick = ()=> go(cur+1, true);
+document.getElementById('play').onclick = (e)=>{
+  playing = !playing;
+  if(playing) t0 = performance.now() - (pausedAt||0);
+  e.currentTarget.textContent = playing ? '❚❚' : '▶';
+};
+document.addEventListener('keydown', e=>{
+  if(e.key===' '){ e.preventDefault(); document.getElementById('play').click(); }
+  if(e.key==='ArrowRight') go(cur+1,true);
+  if(e.key==='ArrowLeft')  go(cur-1,true);
+});
+
+/* ---------- 主循环 ---------- */
+function frame(now){
+  let t = playing ? (now - t0)/1000 : 0;
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle = BG; ctx.fillRect(0,0,W,H);
+  /* 底纹 */
+  ctx.save(); ctx.globalAlpha=.03; ctx.strokeStyle='#ffffff'; ctx.lineWidth=1;
+  for(let x=0;x<W;x+=40){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for(let y=0;y<H;y+=40){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  ctx.restore();
+
+  if(!playing) t = 0;                 /* 暂停时定格 */
+  STEPS[cur].draw(t);
+  requestAnimationFrame(frame);
+}
+go(0, false);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+
+
+
