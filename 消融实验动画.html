@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第21章 消融实验 · 动画</title>
+<style>
+  :root{--bg:#0b1020;--panel:#131a2e;--line:#22304d;--fg:#e8eefc;--dim:#8ea0c2;
+        --a:#4ea8ff;--b:#f7c948;--c:#5ee0a0;--d:#ff7d7d;--e:#b98bff;}
+  *{box-sizing:border-box}
+  body{margin:0;color:var(--fg);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+       background:radial-gradient(1200px 700px at 15% 0%,#16203a 0%,var(--bg) 60%);}
+  .wrap{max-width:1240px;margin:0 auto;padding:20px 20px 32px}
+  header h1{font-size:20px;margin:0 0 4px}
+  header p{margin:0;color:var(--dim);font-size:13px;line-height:1.6}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 12px;position:sticky;top:0;z-index:5;
+        background:linear-gradient(180deg,rgba(11,16,32,.96),rgba(11,16,32,.75));padding:8px 0}
+  .tab{border:1px solid var(--line);background:#111827;color:var(--dim);padding:7px 14px;border-radius:999px;
+       font-size:13px;cursor:pointer;transition:.2s}
+  .tab.on{border-color:var(--a);color:#fff;background:#15325c;box-shadow:0 0 0 3px rgba(78,168,255,.15)}
+  .stage{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  canvas{display:block;width:100%;height:auto}
+  .cap{padding:12px 16px 16px;font-size:13.5px;line-height:1.75;color:var(--dim);min-height:76px;border-top:1px solid var(--line)}
+  .cap b{color:var(--fg)}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--dim)}
+  button.mini{background:#111827;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:6px 12px;cursor:pointer;font-size:13px}
+  .hint{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>第 21 章 · 消融实验：5.68 ms 是哪几块拼起来的</h1>
+    <p>把 cp.async、ldmatrix、PAD 一个个焊死，只留 MMA —— 每一块单独都不到 0.2 ms，可拼起来多出 1 ms。这就是「耦合税」。</p>
+  </header>
+  <div class="tabs" id="tabs"></div>
+  <div class="stage">
+    <canvas id="cv" width="1200" height="640"></canvas>
+    <div class="cap" id="cap"></div>
+  </div>
+  <div class="ctrl">
+    <button class="mini" id="play">暂停</button>
+    <button class="mini" id="prev">上一幕</button>
+    <button class="mini" id="next">下一幕</button>
+    <span class="hint">空格暂停 · ←→ 切幕</span>
+  </div>
+</div>
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1200, H=640;
+const C={a:'#4ea8ff',b:'#f7c948',c:'#5ee0a0',d:'#ff7d7d',e:'#b98bff',dim:'#8ea0c2',fg:'#e8eefc',line:'#22304d'};
+let scene=0, playing=true, t0=performance.now()/1000, frozen=0;
+
+function font(s,w){ctx.font=(w?w+' ':'')+s+'px "Noto Sans SC","PingFang SC",system-ui,sans-serif';}
+function text(s,x,y,size,color,align,weight){
+  font(size,weight||'');ctx.fillStyle=color||C.fg;ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,fill,stroke,r){
+  ctx.beginPath();ctx.roundRect(x,y,w,h,r===undefined?10:r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+function arrow(x1,y1,x2,y2,color,width,dash){
+  if(dash){ctx.setLineDash([5,6]);}
+  ctx.strokeStyle=color;ctx.lineWidth=width||2;
+  ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();
+  ctx.setLineDash([]);
+  const ang=Math.atan2(y2-y1,x2-x1),s=7;
+  ctx.beginPath();ctx.moveTo(x2,y2);
+  ctx.lineTo(x2-s*Math.cos(ang-0.4),y2-s*Math.sin(ang-0.4));
+  ctx.lineTo(x2-s*Math.cos(ang+0.4),y2-s*Math.sin(ang+0.4));
+  ctx.closePath();ctx.fillStyle=color;ctx.fill();
+}
+const ease=p=>p<0.5?2*p*p:1-Math.pow(-2*p+2,2)/2;
+
+/* ---------- 幕1：五根柱子 ---------- */
+const BARS=[
+  {n:'E 只剩 MMA', v:4.50, r:30.5, c:'#5ee0a0', note:'焊死一切搬运'},
+  {n:'C 无 cp.async', v:4.64, r:29.6, c:'#5ee0a0', note:'ldmatrix + MMA'},
+  {n:'D 无 ldmatrix', v:4.70, r:29.2, c:'#5ee0a0', note:'cp.async + MMA'},
+  {n:'A 全量 PAD16', v:5.68, r:24.2, c:'#4ea8ff', note:'真实成绩 5.3–6.4 抖动'},
+  {n:'B 全量 PAD0', v:6.68, r:20.6, c:'#ff7d7d', note:'bank 冲突没治'}
+];
+function s1(p){
+  text('五根柱子：把每一段单独焊死，看它到底占多少', 60, 46, 20, C.fg,'left','600');
+  text('N=4096，128×128 / 4×2 / k16 / 3 级，每项都跑两次取稳', 60, 74, 14, C.dim);
+  const base=488, maxV=7.6, X0=170, BW=110, GAP=62;
+  const yOf=v=>base-330*(v/maxV);
+  // 4.4 地板线
+  ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(94,224,160,.5)';ctx.lineWidth=1.3;
+  ctx.beginPath();ctx.moveTo(X0-40,yOf(4.4));ctx.lineTo(X0+BARS.length*(BW+GAP),yOf(4.4));ctx.stroke();
+  ctx.setLineDash([]);
+  text('地板 4.5', X0+BARS.length*(BW+GAP)+6, yOf(4.4)-14, 11.5, C.c,'left');
+  const t=Math.min(1,p*2.2);
+  BARS.forEach((b,i)=>{
+    const x=X0+i*(BW+GAP), k=Math.min(1,Math.max(0,t*5-i));
+    const h=(base-yOf(b.v))*Math.min(1,k*1.1+0.02);
+    box(x,base-h,BW,h,b.c+'cc',b.c,8);
+    if(k>0.05){
+      text(b.v.toFixed(2), x+BW/2, base-h-16, 14, C.fg,'center','600');
+      text(b.r.toFixed(1)+' TFLOP/s', x+BW/2, base-h-36, 11.5, C.dim,'center');
+    }
+    text(b.n, x+BW/2, base+20, 12.5, C.fg, 'center');
+    text(b.note, x+BW/2, base+40, 11, C.dim,'center');
+  });
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    box(110,566,1010,58,'rgba(78,168,255,.10)','rgba(78,168,255,.4)',12);
+    text('关键反差：单项 4.5–4.7 ms 全是绿的，一拼起来就 5.7 —— 多出的 1 ms 不是任何一项的成本。',136,595,14.5,C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ---------- 幕2：耦合税 ---------- */
+function s2(p){
+  text('账要这么算：4.5 + 0.15 + 0.2 ≠ 5.68', 60,46,20,C.fg,'left','600');
+  text('MMA 是 4.5，ldmatrix 只加 0.15，cp.async 只加 0.2 —— 加起来 4.85，剩下 0.83 是「等」',60,74,14,C.dim);
+
+  // 左：分解条
+  const LX=110, LY=140, LW=520, LH=44;
+  const parts=[
+    ['MMA（纯算）', 4.50, C.c],
+    ['ldmatrix', 0.14, C.b],
+    ['cp.async + 全局搬', 0.20, C.a],
+    ['耦合税（等待/同步）', 0.84, C.d]
+  ];
+  const total=5.68, maxV=6.0;
+  let x=LX; const a=Math.min(1,p*2.4);
+  parts.forEach((pt,i)=>{
+    const w=LW*(pt[1]/maxV)*Math.min(1,Math.max(0,a*4-i));
+    box(x,LY,Math.max(2,w),LH,pt[2]+'cc',pt[2],6);
+    if(w>44) text(pt[1].toFixed(2), x+w/2, LY+LH/2, 13, '#0b1020','center','700');
+    x+=w;
+  });
+  text('5.68 ms = 全量', LX, LY-22, 14, C.fg,'left','600');
+  let ly=LY+70;
+  parts.forEach((pt,i)=>{
+    box(LX, ly, 16, 16, pt[2]+'cc', null, 4);
+    text(pt[0], LX+26, ly+8, 12.5, C.dim);
+    text(pt[1].toFixed(2)+' ms', LX+LW-6, ly+8, 12.5, C.fg,'right');
+    ly+=26;
+  });
+
+  // 右：依赖链
+  const RX=700, RY=150;
+  text('为什么多出 0.83：两条链在同一个点上交错', RX, RY-24, 14, C.fg,'left','600');
+  const up=Math.min(1,p*1.8);
+  // 上一条：搬
+  box(RX, RY, 200, 56, 'rgba(78,168,255,.14)',C.a+'77',8);
+  text('cp.async 搬 panel', RX+14, RY+20, 12.5, C.fg);
+  text('global → shared', RX+14, RY+40, 11.5, C.dim);
+  // 下一条：算
+  box(RX, RY+130, 200, 56, 'rgba(247,201,72,.12)',C.b+'77',8);
+  text('ldmatrix + MMA', RX+14, RY+150, 12.5, C.fg);
+  text('shared → 寄存器', RX+14, RY+170, 11.5, C.dim);
+  // 依赖箭头：搬→算
+  const ay1=RY+56, ay2=RY+130;
+  const pulse = 0.35+0.35*Math.sin(p*Math.PI*4);
+  arrow(RX+100, ay1, RX+100, ay2, 'rgba(255,125,125,'+ (0.45+pulse*0.5) +')', 2.4);
+  text('必须等它落地', RX+112, (ay1+ay2)/2, 11.5, C.d);
+  // 反馈：算完了才发下一块
+  ctx.setLineDash([5,6]);
+  ctx.strokeStyle='rgba(255,125,125,.35)';ctx.lineWidth=1.6;
+  ctx.beginPath();ctx.moveTo(RX+200, RY+158);ctx.lineTo(RX+250, RY+158);ctx.lineTo(RX+250, RY+28);ctx.lineTo(RX+200, RY+28);ctx.stroke();
+  ctx.setLineDash([]);
+  text('算完这一拍，才能发下一块', RX+264, RY+94, 11.5, C.dim);
+
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    text('所以 0.83 ms 不是「搬运慢」，是「搬运和计算被一根线拴住，每次交汇都要等一拍」。', RX, RY+250, 13, C.fg);
+    text('这也解释了为什么 full 那组时间会抖（5.3–6.4）：等的是最后一笔落地的时刻，谁先到谁先算。', RX, RY+276, 12.5, C.dim);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ---------- 幕3：PAD 与 swizzle 到底值不值 ---------- */
+function s3(p){
+  text('顺带把「swizzle 值不值」当场算掉：PAD 已经在治冲突了', 60,46,20,C.fg,'left','600');
+  text('左：PAD=0 时 16 行全挤在同 4 个 bank；右：PAD=16 之后每行错开 8 个 bank',60,74,14,C.dim);
+
+  const drawPanel=(x0,y0,pad,label,tag,color)=>{
+    text(label, x0, y0-18, 13.5, color,'left','600');
+    const rows=8, rh=26;
+    for(let r=0;r<rows;r++){
+      const off = pad? (r*8)%32 : 0;           // bank 起点
+      for(let b=0;b<4;b++){
+        const bank=(off+b)%32;
+        box(x0+b*26, y0+r*rh, 24, rh-4, 'rgba(255,255,255,.05)', 'rgba(255,255,255,.12)', 4);
+        text(String(bank), x0+b*26+12, y0+r*rh+(rh-4)/2, 10.5, pad?C.c:C.d,'center');
+      }
+      text('row '+r, x0-10, y0+r*rh+(rh-4)/2, 10.5, C.dim,'right');
+    }
+    text(tag, x0, y0+rows*rh+16, 12, color);
+  };
+  const a=Math.min(1,p*1.6);
+  ctx.globalAlpha=a;
+  drawPanel(200, 170, 0, 'PAD=0：每行都从 bank 0 开始', '16 行要排队 → 冲突', C.d);
+  drawPanel(760, 170, 1, 'PAD=16：每行往后错 8 个 bank', '4 行错开 → 冲突基本消失', C.c);
+  ctx.globalAlpha=1;
+
+  arrow(580, 270, 700, 270, 'rgba(94,224,160,.7)', 2);
+
+  if(p>0.5){
+    ctx.globalAlpha=Math.min(1,(p-0.5)/0.3);
+    box(110, 440, 1010, 150, 'rgba(247,201,72,.08)','rgba(247,201,72,.4)',12);
+    text('实测：PAD=0 是 6.68 ms，PAD=16 是 5.68 ms → 这一层 padding 值 1.0 ms。', 136, 472, 15, C.fg,'left','600');
+    text('swizzle 能做的是「不浪费那 1 KB smem 也把冲突解掉」。可 24 KB 和 25 KB 都是 2 blk/SM，', 136, 500, 13.5, C.dim);
+    text('smem 上限 48 KB 一块都没省下来 → 收益 0。所以 swizzle 在这个配置上不值得做，', 136, 524, 13.5, C.dim);
+    text('真正的钱在上一幕那 0.83 ms 的耦合税里。', 136, 548, 13.5, C.b);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ---------- 幕4：加深流水也救不了 ---------- */
+function s4(p){
+  text('那就加深流水试试？数据说不行', 60,46,20,C.fg,'left','600');
+  text('同一个 4×2 形状，3/4/5/6 级流水：前三级几乎没差，第六级掉进 1 blk/SM 直接塌',60,74,14,C.dim);
+  const D=[['s3',5.68,2,'25 KB'],['s4',5.30,2,'34 KB'],['s5',5.77,2,'42 KB'],['s6',7.28,1,'51 KB']];
+  const base=500,maxV=8.2,X0=180,BW=140,GAP=90;
+  const yOf=v=>base-320*(v/maxV);
+  const t=Math.min(1,p*2.2);
+  D.forEach((d,i)=>{
+    const x=X0+i*(BW+GAP),k=Math.min(1,Math.max(0,t*4-i));
+    const h=(base-yOf(d[1]))*Math.min(1,k*1.1+0.02);
+    const bad=d[2]===1;
+    box(x,base-h,BW,h,bad?'rgba(255,125,125,.6)':'rgba(78,168,255,.5)',bad?C.d:C.a,8);
+    if(k>0.05){ text(d[1].toFixed(2), x+BW/2, base-h-16, 13.5, C.fg,'center','600'); }
+    text(d[0]+' 级', x+BW/2, base+20, 13, C.fg,'center');
+    text(d[2]+' blk · '+d[3], x+BW/2, base+40, 11, bad?C.d:C.dim,'center');
+  });
+  ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(94,224,160,.5)';ctx.lineWidth=1.3;
+  ctx.beginPath();ctx.moveTo(X0-40,yOf(4.5));ctx.lineTo(X0+D.length*(BW+GAP),yOf(4.5));ctx.stroke();
+  ctx.setLineDash([]);
+  text('地板 4.5', X0+D.length*(BW+GAP)+6, yOf(4.5)-14, 11.5, C.c,'left');
+
+  if(p>0.55){
+    ctx.globalAlpha=Math.min(1,(p-0.55)/0.3);
+    box(110,576,1010,52,'rgba(185,139,255,.10)','rgba(185,139,255,.4)',12);
+    text('结论：这 0.83 ms 不是「流水不够深」，而是「每一拍都必须等最后一笔落地」—— 加深只是把等待挪个位置。',136,602,13.5,C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ---------- 场景表 ---------- */
+const scenes=[
+  {t:'1 · 五根柱子', draw:s1, cap:'<b>把每一段单独焊死：只留 MMA 是 4.50 ms（30.5 TFLOP/s，正好对上 31 的估算），加 ldmatrix 是 4.64，加 cp.async 是 4.70。</b> 可全量一拼就是 5.68（多次跑在 5.3–6.4 之间抖）。单项全绿，拼起来不对 —— 这中间的差额才是要查的东西。'},
+  {t:'2 · 耦合税', draw:s2, cap:'<b>4.50 + 0.14 + 0.20 = 4.84，实测 5.68，剩下 0.84 ms 是「等」。</b> cp.async 搬来的 panel 是 ldmatrix 的唯一来源，ldmatrix 又要喂 MMA；算完这一拍才能发下一块。两条链在每一拍交汇一次，每次都要等最后一笔 16 B 落地。抖动的原因也在这：等的是「最后一笔什么时候到」。'},
+  {t:'3 · PAD vs swizzle', draw:s3, cap:'<b>PAD=0 时 16 行都从 bank 0 起步，排队；PAD=16 每行错开 8 个 bank，冲突基本消失 —— 实测这一层 padding 值 1.0 ms。</b> swizzle 能省下那 1 KB smem，可 24 KB 与 25 KB 都是 2 blk/SM，一块也没多装，收益 0。这个配置上 swizzle 不值得做。'},
+  {t:'4 · 加深流水', draw:s4, cap:'<b>3/4/5 级流水几乎没差（5.68/5.30/5.77），第 6 级吃 51 KB 掉进 1 blk/SM，直接 7.28。</b> 所以那 0.84 ms 不是「流水不够深」，而是「每一拍都必须等最后一笔落地」。真正能往下压的只有两条：减少 k 步数（KSTEP 32）或让同步更少。'}
+];
+
+/* ---------- 交互 ---------- */
+const tabs=document.getElementById('tabs'), capEl=document.getElementById('cap');
+scenes.forEach((s,i)=>{
+  const b=document.createElement('button');
+  b.className='tab'+(i===0?' on':'');b.textContent=s.t;
+  b.onclick=()=>go(i,false);tabs.appendChild(b);
+});
+function go(n,freeze){
+  scene=(n+scenes.length)%scenes.length;
+  t0=performance.now()/1000;
+  if(freeze){playing=false;frozen=30;}
+  [...tabs.children].forEach((b,i)=>b.classList.toggle('on',i===scene));
+  capEl.innerHTML=scenes[scene].cap;
+  document.getElementById('play').textContent=playing?'暂停':'播放';
+}
+document.getElementById('prev').onclick=()=>go(scene-1,false);
+document.getElementById('next').onclick=()=>go(scene+1,false);
+document.getElementById('play').onclick=()=>{
+  playing=!playing;if(playing)t0=performance.now()/1000;
+  document.getElementById('play').textContent=playing?'暂停':'播放';
+};
+window.addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();document.getElementById('play').click();}
+  if(e.code==='ArrowRight')go(scene+1,false);
+  if(e.code==='ArrowLeft')go(scene-1,false);
+});
+
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.03)';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=60){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=60){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  const t=playing?(performance.now()/1000-t0):frozen;
+  const p=Math.min(1,(t%14)/11);
+  scenes[scene].draw(p,t);
+  requestAnimationFrame(loop);
+}
+go(0,false);
+loop();
+window.__go=go;
+window.__freeze=()=>{playing=false;frozen=30;};
+</script>
+</body>
+</html>
