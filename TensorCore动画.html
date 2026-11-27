@@ -48,6 +48,7 @@
     <button id="b1">2. 一条 HMMA = 4096</button>
     <button id="b2">3. 谁顶上来</button>
     <button id="b3">4. 沙盘：拖分块和精度</button>
+    <button id="b4">5. 实测：17.20 ms</button>
   </div>
 
   <div class="stage"><canvas id="cv"></canvas></div>
@@ -269,17 +270,60 @@ function s4(p){
   txt('拖 TILE 到 512：搬运 4 次 → 带宽只剩 1.1 ms，这时算力才重新变成主要瓶颈', 60, 500, {size:11.5, color:T2});
 }
 
+
+/* ---------- 幕 5：四组实测 ---------- */
+function s5(p){
+  txt('⑤ 实测：17.20 ms，比预测的 7–10 ms 差了一倍', 60, 58, {size:20, weight:'600'});
+  txt('N=4096，6 次取最快；虚线是 19.04 ms（第 15 章最好的 reg8+预取）', 60, 88, {size:12.5, color:T2});
+
+  var arr = [
+    {n:'128×128 fp32', v:21.74, t:'6.32', c:RD},
+    {n:'128×128 fp16', v:17.52, t:'7.84', c:GR},
+    {n:'128×256 fp16', v:26.51, t:'5.18', c:YL},
+    {n:'fp16 +lb(256,2)', v:17.20, t:'7.99', c:CY}
+  ];
+  var base = 400, scale = 9.4, bwd = 130, gp = 40;
+  var x0 = (W_ - (arr.length*bwd + (arr.length-1)*gp)) / 2;
+
+  var y19 = base - 19.04 * scale;
+  line(110, y19, 910, y19, '#6b7a86', 1.2, [5,4]);
+  txt('ch15 19.04 ms', 975, y19 - 10, {size:10.5, color:'#6b7a86', align:'right'});
+
+  var ybw = base - 8.7 * scale;
+  line(110, ybw, 910, ybw, 'rgba(53,214,230,.55)', 1, [4,4]);
+  txt('fp16 搬运地板 8.7 ms', 975, ybw + 12, {size:10.5, color:CY, align:'right'});
+
+  for (var i = 0; i < arr.length; i++){
+    var k = clamp(p*(arr.length + 0.5) - i, 0, 1);
+    if (k <= 0) continue;
+    var h = arr[i].v * scale;
+    var x = x0 + i*(bwd+gp);
+    box(x, base - h*k, bwd, h*k, {fill:'rgba(255,255,255,.05)', stroke:arr[i].c, lw:1.5, r:6});
+    txt(arr[i].v.toFixed(2) + ' ms', x + bwd/2, base - h + 18, {size:13, color:arr[i].c, align:'center', weight:'600'});
+    txt(arr[i].t + ' TFLOP/s', x + bwd/2, base - h + 38, {size:10.5, color:T2, align:'center'});
+    txt(arr[i].n, x + bwd/2, base + 20, {size:11.5, color:T2, align:'center'});
+  }
+
+  if (p > 0.8){
+    txt('字节减半（21.7 → 17.5）时间却没减半：第二根墙是「给养」——每条 HMMA 前都要 ldmatrix 把片段搬进寄存器，', 60, 452, {size:12, color:T1});
+    txt('可一个 SM 只装 1 个 block、8 warp，没别的 warp 替它等。', 60, 474, {size:12, color:T1});
+    txt('张量核不是算不快，是喂不上。', 60, 500, {size:13, color:CY, weight:'600'});
+  }
+}
+
 /* ============ 主循环 ============ */
 var scenes = [
   { dur: 6, nt: '一条指令，一个乘加', np: '现在这条路：每个 lane 一拍算一个乘加。整卡一拍 1536 个乘加，4096³ 需要 6.87×10¹⁰ 次，除下来 17.6 ms —— 这就是算力地板。它和指令数、和 SM 数、和主频直接挂钩，跟带宽和延迟都没关系。' },
   { dur: 7, nt: '一条 HMMA，4096 个乘加', np: 'Tensor Core 不加速单个乘加，它把整块 16×16×16 的乘加交出一条指令完成：A 一块 16×16、B 一块 16×16，k 方向走 16 深，直接产出一整块 16×16 的 C。指令条数因此少 128 倍，算力地板大约掉到 FP32 的 1/4。' },
   { dur: 7, nt: '算力塌了，带宽没塌', np: '同一份数据要搬的字节数完全没变：128 分块下 A、B 各被重新搬 32 次，共 4.29 GB，按 248 GB/s 就是 17.3 ms。所以只上 Tensor Core 会毫无收益 —— 松了一根绳子，另一根立刻绷紧。要真快，必须同时把重复搬运降下来。' },
-  { dur: 8, nt: '沙盘：谁在限制你', np: '拖分块和精度：搬运总量随 TILE 变大而线性下降（次数 = N/TILE），精度从 fp32 换 fp16 再降一半。当带宽柱低于算力柱，说明瓶颈换人 —— 这也是我们这一章要实测的东西：wmma 128/256、float/half 三种组合。' }
+  { dur: 8, nt: '沙盘：谁在限制你', np: '拖分块和精度：搬运总量随 TILE 变大而线性下降（次数 = N/TILE），精度从 fp32 换 fp16 再降一半。当带宽柱低于算力柱，说明瓶颈换人 —— 这也是我们这一章要实测的东西：wmma 128/256、float/half 三种组合。' },
+  { dur: 8, nt: '实测：17.20 ms，预测的 7–10 ms 没到', np: '四种组合全跑了：128×128 fp32 输入 21.74 ms（被 4.29 GB 的搬运按住，带宽地板 17.3）；换成 fp16 输入 17.52 ms，加了 launch_bounds(256,2) 变成 17.20 ms；128×256 反而退到 26.51 ms。最扎眼的是：字节减半后时间没跟着减半（21.7 → 17.5），说明第二根绳子不是带宽，而是给养速度——每条 HMMA 前都要 ldmatrix 把片段从共享内存搬进寄存器，而一个 SM 只装 1 个 block、8 个 warp，没人替它等。' }
 ];
 
 var idx = 0, t0 = 0, playing = true, lastT = 0;
 var tabs = [document.getElementById('b0'), document.getElementById('b1'),
-            document.getElementById('b2'), document.getElementById('b3')];
+            document.getElementById('b2'), document.getElementById('b3'),
+            document.getElementById('b4')];
 var ctrl = document.getElementById('ctrl');
 var nt = document.getElementById('nt'), npEl = document.getElementById('np');
 var progI = document.querySelector('.prog i');
@@ -304,7 +348,8 @@ function draw(t){
   if (idx === 0) s1(t);
   else if (idx === 1) s2(t);
   else if (idx === 2) s3(t);
-  else s4(t);
+  else if (idx === 3) s4(t);
+  else s5(t);
 }
 
 function loop(now){

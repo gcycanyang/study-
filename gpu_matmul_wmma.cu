@@ -1,8 +1,8 @@
 // gpu_matmul_wmma.cu -- tensor-core (WMMA) matmul on top of ch15's best version.
 // FFMA (1 multiply-add per lane) -> HMMA (16x16x16 block per warp).
-// Question this file is built to answer: once compute gets cheap, does global
-// traffic become the new wall? So we measure the same kernel with float inputs
-// (tile 128) and with half inputs (tile 128 and 256).
+// Question this file answers: once compute gets cheap, what becomes the wall?
+// Variants: 128x128 fp32-in, 128x128 fp16-in, 128x256 fp16-in, plus a
+// launch_bounds(256,2) copy to ask whether occupancy or traffic is the real cap.
 // pure ASCII only.
 #include <cstdio>
 #include <cstdlib>
@@ -20,26 +20,28 @@ static void chk(cudaError_t e, const char* what){
 __device__ inline float to_f(__half v){ return __half2float(v); }
 __device__ inline float to_f(float  v){ return v; }
 
-/* TILE: block tile (TILE x TILE). WM/WN: warps along rows/cols.
-   warp tile = (TILE/WM) x (TILE/WN), each side a multiple of 16.
-   KSTEP: k panel depth held in smem; 16 halfs of k per mma step. */
-template<class InT, int TILE, int WM, int WN, int KSTEP>
-__global__ void mm_wmma(const InT* __restrict__ A, const InT* __restrict__ B,
-                        float* __restrict__ C, int N){
-    const int PAD = 8;                       /* half: 8 halfs = 16 B = 4 banks of skew */
-    __shared__ __half As[KSTEP][TILE + PAD];
-    __shared__ __half Bs[KSTEP][TILE + PAD];
+/* TM_ x TN_: block tile. WM/WN: warps along rows/cols -> warp tile
+   (TM_/WM) x (TN_/WN), each side a multiple of 16. KSTEP: k depth in smem. */
+template<class InT, int TM_, int TN_, int WM, int WN, int KSTEP>
+__device__ __forceinline__ void mm_body(const InT* __restrict__ A, const InT* __restrict__ B,
+                                        float* __restrict__ C, int N){
+    const int PAD = 16;            /* 16 halfs = 32 B: keeps every row 256-bit aligned */
+    /* A panel is stored row-major [row][k]: wmma matrix_a row_major reads
+       ptr[i*ldm + j] = A[row0+i][k0+j], which is exactly what we want.
+       The first version stored [k][row] and quietly computed A transposed. */
+    __shared__ __half As[TM_][KSTEP];
+    __shared__ __half Bs[KSTEP][TN_ + PAD];
 
-    const int FM = TILE / WM / 16;           /* fragments per warp along rows */
-    const int FN = TILE / WN / 16;           /* fragments per warp along cols */
+    const int FM = TM_ / WM / 16;
+    const int FN = TN_ / WN / 16;
     const int NT = WM * WN * 32;
 
     int tid  = threadIdx.x;
     int warp = tid >> 5;
     int wr = warp / WN, wc = warp % WN;
 
-    int row0 = blockIdx.y * TILE + wr * (FM * 16);
-    int col0 = blockIdx.x * TILE + wc * (FN * 16);
+    int row0 = blockIdx.y * TM_ + wr * (FM * 16);
+    int col0 = blockIdx.x * TN_ + wc * (FN * 16);
 
     fragment<accumulator, 16, 16, 16, float> acc[FM][FN];
     #pragma unroll
@@ -50,18 +52,24 @@ __global__ void mm_wmma(const InT* __restrict__ A, const InT* __restrict__ B,
     fragment<matrix_a, 16, 16, 16, __half, row_major> af[FM];
     fragment<matrix_b, 16, 16, 16, __half, row_major> bf[FN];
 
-    int aRow = blockIdx.y * TILE;            /* A rows this block owns */
-    int bCol = blockIdx.x * TILE;            /* B cols this block owns */
-    int niter = (KSTEP * TILE + NT - 1) / NT;
+    int aRow = blockIdx.y * TM_;
+    int bCol = blockIdx.x * TN_;
+    int nA = (KSTEP * TM_ + NT - 1) / NT;
+    int nB = (KSTEP * TN_ + NT - 1) / NT;
 
     for (int kb = 0; kb < N / KSTEP; kb++){
         int k0 = kb * KSTEP;
 
-        for (int t = 0; t < niter; t++){
+        for (int t = 0; t < nA; t++){
             int idx = tid + t * NT;
-            if (idx >= KSTEP * TILE) continue;
-            int kk = idx / TILE, col = idx % TILE;
-            As[kk][col] = __float2half(to_f(A[(long long)(aRow + col) * N + k0 + kk]));
+            if (idx >= KSTEP * TM_) continue;
+            int col = idx / KSTEP, kk = idx % KSTEP;
+            As[col][kk] = __float2half(to_f(A[(long long)(aRow + col) * N + k0 + kk]));
+        }
+        for (int t = 0; t < nB; t++){
+            int idx = tid + t * NT;
+            if (idx >= KSTEP * TN_) continue;
+            int kk = idx / TN_, col = idx % TN_;
             Bs[kk][col] = __float2half(to_f(B[(long long)(k0 + kk) * N + bCol + col]));
         }
         __syncthreads();
@@ -70,10 +78,10 @@ __global__ void mm_wmma(const InT* __restrict__ A, const InT* __restrict__ B,
         for (int kk = 0; kk < KSTEP; kk += 16){
             #pragma unroll
             for (int i = 0; i < FM; i++)
-                load_matrix_sync(af[i], &As[kk][wr * FM * 16 + i * 16], TILE + PAD);
+                load_matrix_sync(af[i], &As[wr * FM * 16 + i * 16][kk], KSTEP);
             #pragma unroll
             for (int j = 0; j < FN; j++)
-                load_matrix_sync(bf[j], &Bs[kk][wc * FN * 16 + j * 16], TILE + PAD);
+                load_matrix_sync(bf[j], &Bs[kk][wc * FN * 16 + j * 16], TN_ + PAD);
 
             #pragma unroll
             for (int i = 0; i < FM; i++)
@@ -92,23 +100,38 @@ __global__ void mm_wmma(const InT* __restrict__ A, const InT* __restrict__ B,
                               acc[i][j], N, mem_row_major);
 }
 
-/* float -> half on device (one pass, outside the timed region) */
+template<class InT, int TM_, int TN_, int WM, int WN, int KSTEP>
+__global__ void mm_wmma(const InT* __restrict__ A, const InT* __restrict__ B,
+                        float* __restrict__ C, int N){
+    mm_body<InT, TM_, TN_, WM, WN, KSTEP>(A, B, C, N);
+}
+
+/* force 2 blocks per SM: the register file gets capped at 128 per thread */
+template<class InT, int TM_, int TN_, int WM, int WN, int KSTEP>
+__global__ void __launch_bounds__(WM * WN * 32, 2)
+mm_wmma_lb(const InT* __restrict__ A, const InT* __restrict__ B,
+           float* __restrict__ C, int N){
+    mm_body<InT, TM_, TN_, WM, WN, KSTEP>(A, B, C, N);
+}
+
 __global__ void f2h(const float* __restrict__ src, __half* __restrict__ dst, long long n){
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long stride = (long long)gridDim.x * blockDim.x;
     for (; i < n; i += stride) dst[i] = __float2half(src[i]);
 }
 
-struct Res { float ms; int regs; int blocksPerSm; int localBytes; };
+struct Res { float ms; int regs; int blocksPerSm; int localBytes; int threads; };
 
-template<class InT, int TILE, int WM, int WN, int KSTEP>
-Res bench(const InT* dA, const InT* dB, float* dC, int N){
-    void* fn = (void*)&mm_wmma<InT, TILE, WM, WN, KSTEP>;
+template<class InT, int TM_, int TN_, int WM, int WN, int KSTEP, bool LB>
+static Res bench(const InT* dA, const InT* dB, float* dC, int N){
     int threads = WM * WN * 32;
-    dim3 blk(threads), grd(N / TILE, N / TILE);
+    dim3 blk(threads), grd(N / TN_, N / TM_);
+    const void* fn = LB ? (const void*)&mm_wmma_lb<InT, TM_, TN_, WM, WN, KSTEP>
+                        : (const void*)&mm_wmma<InT, TM_, TN_, WM, WN, KSTEP>;
 
-    /* warmup */
-    mm_wmma<InT, TILE, WM, WN, KSTEP><<<grd, blk>>>(dA, dB, dC, N);
+    if (LB) mm_wmma_lb<InT, TM_, TN_, WM, WN, KSTEP><<<grd, blk>>>(dA, dB, dC, N);
+    else    mm_wmma<InT, TM_, TN_, WM, WN, KSTEP><<<grd, blk>>>(dA, dB, dC, N);
+    chk(cudaPeekAtLastError(), "launch");
     chk(cudaDeviceSynchronize(), "warm");
 
     cudaEvent_t s, e;
@@ -116,7 +139,8 @@ Res bench(const InT* dA, const InT* dB, float* dC, int N){
     float best = 1e30f;
     for (int it = 0; it < 6; it++){
         chk(cudaEventRecord(s), "rec");
-        mm_wmma<InT, TILE, WM, WN, KSTEP><<<grd, blk>>>(dA, dB, dC, N);
+        if (LB) mm_wmma_lb<InT, TM_, TN_, WM, WN, KSTEP><<<grd, blk>>>(dA, dB, dC, N);
+        else    mm_wmma<InT, TM_, TN_, WM, WN, KSTEP><<<grd, blk>>>(dA, dB, dC, N);
         chk(cudaEventRecord(e), "rec");
         chk(cudaEventSynchronize(e), "sync");
         float ms = 0.f; chk(cudaEventElapsedTime(&ms, s, e), "elapsed");
@@ -127,23 +151,23 @@ Res bench(const InT* dA, const InT* dB, float* dC, int N){
     cudaFuncAttributes fa;
     chk(cudaFuncGetAttributes(&fa, fn), "attr");
     cudaDeviceProp p; chk(cudaGetDeviceProperties(&p, 0), "prop");
-    int bps = p.regsPerMultiprocessor / ((fa.numRegs > 0 ? fa.numRegs : 1) * threads);
-    if (bps > p.sharedMemPerMultiprocessor / (int)fa.sharedSizeBytes) bps = p.sharedMemPerMultiprocessor / (int)fa.sharedSizeBytes;
-    Res r; r.ms = best; r.regs = fa.numRegs; r.blocksPerSm = bps; r.localBytes = (int)fa.localSizeBytes;
+    int bps = p.regsPerMultiprocessor / (fa.numRegs * threads);
+    int bpsS = p.sharedMemPerMultiprocessor / (int)fa.sharedSizeBytes;
+    if (bpsS < bps) bps = bpsS;
+    Res r; r.ms = best; r.regs = fa.numRegs; r.blocksPerSm = bps;
+    r.localBytes = (int)fa.localSizeBytes; r.threads = threads;
     return r;
 }
 
-static void row(const char* name, Res r, int TILE, double N, double inBytes, double bw){
-    double t = r.ms;
-    double tf = 2.0 * N * N * N / (t * 1e9);
-    printf("  %-22s : %7.2f ms   %6.2f TFLOP/s   traffic %.2f GB -> %.1f ms   regs %d  blk/SM %d  spill %d B\n",
-           name, t, tf, inBytes, inBytes / bw, r.regs, r.blocksPerSm, r.localBytes);
-    (void)TILE;
+static void row(const char* name, Res r, double N, double trafficGB, double bw, float ref){
+    double tf = 2.0 * N * N * N / (r.ms * 1e9);
+    printf("  %-18s: %7.2f ms  %6.2f TFLOP/s | traffic %5.2f GB -> %5.1f ms | regs %3d thr %3d blk/SM %d spill %d B | %.2fx vs ch15\n",
+           name, r.ms, tf, trafficGB, trafficGB / bw * 1000.0, r.regs, r.threads, r.blocksPerSm, r.localBytes, ref / r.ms);
 }
 
 int main(){
     cudaDeviceProp p; chk(cudaGetDeviceProperties(&p, 0), "prop");
-    printf("device: %s  SM=%d  clock %.2f GHz  bw(ref) 248 GB/s  compute floor(FFMA) 17.6 ms\n\n",
+    printf("device: %s  SM=%d  clock %.2f GHz  bw(ref) 248 GB/s  FFMA floor 17.6 ms\n\n",
            p.name, p.multiProcessorCount, p.clockRate / 1e6);
 
     const int N = 4096;
@@ -164,28 +188,28 @@ int main(){
     f2h<<<1024, 256>>>(dA, dAh, tot); f2h<<<1024, 256>>>(dB, dBh, tot);
     chk(cudaDeviceSynchronize(), "conv");
 
-    const double bw = 248.0;
-    /* global traffic of A and B for a TILE-square block tile: (N/TILE) passes over N^2 */
-    double tr128f = 2.0 * (N / 128.0) * (double)N * N * 4.0 / 1e9;
-    double tr128h = 2.0 * (N / 128.0) * (double)N * N * 2.0 / 1e9;
-    double tr256h = 2.0 * (N / 256.0) * (double)N * N * 2.0 / 1e9;
+    const double bw = 248.0, ref = 19.04;
+    /* traffic of A + B for a TM x TN block tile: N^2 * bytes * (N/TN + N/TM) */
+    double tr128f = (double)N * N * 4.0 * (N / 128.0 + N / 128.0) / 1e9;
+    double tr128h = (double)N * N * 2.0 * (N / 128.0 + N / 128.0) / 1e9;
+    double tr256h = (double)N * N * 2.0 * (N / 256.0 + N / 128.0) / 1e9;
 
-    Res r1 = bench<float, 128, 4, 2, 32>(dA, dB, dC, N);
-    Res r2 = bench<__half, 128, 4, 2, 32>(dAh, dBh, dC, N);
-    Res r3 = bench<__half, 256, 4, 4, 32>(dAh, dBh, dC, N);
+    Res r1 = bench<float, 128, 128, 4, 2, 32, false>(dA, dB, dC, N);
+    Res r2 = bench<__half, 128, 128, 4, 2, 32, false>(dAh, dBh, dC, N);
+    Res r3 = bench<__half, 128, 256, 2, 4, 32, false>(dAh, dBh, dC, N);
+    Res r4 = bench<__half, 128, 128, 4, 2, 32, true>(dAh, dBh, dC, N);
 
-    printf("N=%d  (three wmma variants, 6 iters, best)\n", N);
-    row("wmma 128  float-in", r1, 128, N, tr128f, bw);
-    row("wmma 128  half-in ", r2, 128, N, tr128h, bw);
-    row("wmma 256  half-in ", r3, 256, N, tr256h, bw);
+    printf("N=%d  (6 iters each, best)\n", N);
+    row("wmma 128x128 fp32", r1, N, tr128f, bw, ref);
+    row("wmma 128x128 fp16", r2, N, tr128h, bw, ref);
+    row("wmma 128x256 fp16", r3, N, tr256h, bw, ref);
+    row("128x128 fp16 +lb(2)", r4, N, tr128h, bw, ref);
 
-    float ref = 19.04f;
     printf("\n  ch15 best (reg8 + prefetch) : %7.2f ms\n", ref);
-    printf("  best wmma here              : %7.2f ms   (%.2fx vs ch15)\n", r3.ms, ref / r3.ms);
 
-    /* correctness: wmma 256 half-in vs double reference on a sample */
     chk(cudaMemset(dC, 0, bytesF), "memset");
-    mm_wmma<__half, 256, 4, 4, 32><<<dim3(N/256, N/256), dim3(512)>>>(dAh, dBh, dC, N);
+    mm_wmma<__half, 128, 256, 2, 4, 32><<<dim3(N/256, N/128), dim3(256)>>>(dAh, dBh, dC, N);
+    chk(cudaPeekAtLastError(), "launch");
     chk(cudaDeviceSynchronize(), "sync");
     float* hC = (float*)malloc(bytesF);
     chk(cudaMemcpy(hC, dC, bytesF, cudaMemcpyDeviceToHost), "cp");
@@ -199,7 +223,7 @@ int main(){
         if (d > maxdiff) maxdiff = d;
         if (fabs(ref2) > maxref) maxref = fabs(ref2);
     }
-    printf("  correctness (wmma 256 half-in vs double): maxdiff/ref = %.5f\n", maxdiff / (maxref > 1 ? maxref : 1));
+    printf("  correctness (wmma 128x256 fp16 vs double): maxdiff/ref = %.5f\n", maxdiff / (maxref > 1 ? maxref : 1));
 
     cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dAh); cudaFree(dBh);
     free(hA); free(hB); free(hC);
