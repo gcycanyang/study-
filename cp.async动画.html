@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>cp.async 动画 · 一条指令直达共享内存，还能排三级队</title>
+<style>
+  :root{ --bg:#080c10; --panel:#0f151b; --line:#1d2833; --t1:#e6edf3; --t2:#8b9aa7; --cy:#35d6e6; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--t1);
+        font-family:-apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  .wrap{ max-width:1080px; margin:0 auto; padding:18px 20px 40px; }
+  .hdr{ display:flex; align-items:baseline; gap:12px; margin-bottom:10px; }
+  .hdr h1{ font-size:17px; margin:0; font-weight:600; }
+  .hdr span{ font-size:12px; color:var(--t2); }
+  .tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+  .tabs button{ background:var(--panel); color:var(--t2); border:1px solid var(--line);
+        border-radius:7px; padding:5px 11px; font-size:12px; cursor:pointer; }
+  .tabs button.on{ color:#04141a; background:var(--cy); border-color:var(--cy); font-weight:600; }
+  .stage{ position:relative; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#0a1015; }
+  canvas{ display:block; width:100%; height:auto; }
+  .bar{ display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar button{ width:34px; height:26px; border-radius:6px; background:var(--panel);
+        color:var(--t2); border:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .bar .prog{ flex:1; height:5px; background:#16202a; border-radius:3px; overflow:hidden; }
+  .bar .prog i{ display:block; height:100%; background:var(--cy); width:0; }
+  .bar em{ font-style:normal; font-size:12px; color:var(--t2); }
+  .notes{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:14px 18px; font-size:13.5px; line-height:1.85; color:var(--t2); }
+  .notes h3{ margin:0 0 6px; font-size:13px; color:var(--cy); font-weight:600; }
+  .notes p{ margin:0; }
+  .hint{ margin-top:8px; font-size:11.5px; color:#5d6b77; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><h1>cp.async：一条指令直达共享内存，然后排三级队</h1><span>第 18 章 · 6.51 ms（19.04 的 2.93 倍）</span></div>
+
+  <div class="tabs">
+    <button id="b0" class="on">1. 两条指令 → 一条</button>
+    <button id="b1">2. 三级流水</button>
+    <button id="b2">3. 级数换占用率</button>
+    <button id="b3">4. 实测：6.51 ms</button>
+  </div>
+
+  <div class="stage"><canvas id="cv"></canvas></div>
+
+  <div class="bar">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="prog"><i id="prog"></i></div>
+    <em id="cnt">1 / 4</em>
+  </div>
+
+  <div class="notes">
+    <h3 id="nt">加载中…</h3>
+    <p id="np"></p>
+  </div>
+  <div class="hint">空格 = 下一幕　◀ ▶ 切幕</div>
+</div>
+
+<script>
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var W_ = 1000, H = 540;
+function fit(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = W_ * dpr; cv.height = H * dpr;
+  cv.style.aspectRatio = W_ + '/' + H;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+var T1='#e6edf3', T2='#8b9aa7', T3='#5d6b77', CY='#35d6e6', RD='#ff6b6b',
+    GR='#48d597', BL='#4a9eff', YL='#e8c46a', LINE='#1d2833';
+function txt(s,x,y,o){
+  o = o||{};
+  ctx.font = (o.weight||'400') + ' ' + (o.size||13) + 'px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = o.color||T1; ctx.textAlign = o.align||'left'; ctx.textBaseline = o.base||'middle';
+  ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,o){
+  o = o||{}; var r = o.r===undefined?4:o.r;
+  if (w <= 0 || h <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+  if(o.fill){ ctx.fillStyle = o.fill; ctx.fill(); }
+  if(o.stroke){ ctx.strokeStyle = o.stroke; ctx.lineWidth = o.lw||1; ctx.stroke(); }
+}
+function arrow(x1,y1,x2,y2,c,w){
+  line(x1,y1,x2,y2,c,w||1.5);
+  var a = Math.atan2(y2-y1, x2-x1);
+  line(x2,y2,x2-8*Math.cos(a-0.4),y2-8*Math.sin(a-0.4),c,w||1.5);
+  line(x2,y2,x2-8*Math.cos(a+0.4),y2-8*Math.sin(a+0.4),c,w||1.5);
+}
+function line(x1,y1,x2,y2,c,w,dash){
+  ctx.beginPath(); ctx.setLineDash(dash||[]); ctx.strokeStyle=c; ctx.lineWidth=w||1;
+  ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); ctx.setLineDash([]);
+}
+var clamp = function(v,a,b){ return Math.min(b, Math.max(a, v)); };
+
+/* 幕 1：旧路线 vs cp.async */
+function s1(p){
+  txt('① 旧路线要两跳，cp.async 一跳', 60, 54, {size:20, weight:'600'});
+  txt('旧：LDG（显存→寄存器）→ STS（寄存器→共享内存）；STS 必须等 LDG 回来才能写', 60, 86, {size:12, color:T2});
+
+  var y1 = 200, bw = 150, bh = 46;
+  txt('旧路线', 70, y1 - 30, {size:13, color:YL, weight:'600'});
+  box(70, y1, bw, bh, {fill:'rgba(232,196,106,.14)', stroke:YL, r:6});
+  txt('显存', 70 + bw/2, y1 + bh/2, {size:13, align:'center'});
+  box(290, y1, bw, bh, {fill:'rgba(53,214,230,.12)', stroke:CY, r:6});
+  txt('寄存器 ra/rb', 290 + bw/2, y1 + bh/2, {size:12.5, align:'center'});
+  box(510, y1, bw, bh, {fill:'rgba(72,213,151,.12)', stroke:GR, r:6});
+  txt('共享内存', 510 + bw/2, y1 + bh/2, {size:13, align:'center'});
+
+  arrow(220, y1 + bh/2, 290, y1 + bh/2, YL);
+  arrow(440, y1 + bh/2, 510, y1 + bh/2, CY);
+
+  if (p > 0.5){
+    txt('①', 250, y1 + 32, {size:11, color:YL});
+    txt('② 这一笔要等 ① 的数据到齐', 300, y1 + 84, {size:11.5, color:RD});
+    line(300, y1 + 70, 470, y1 + 70, 'rgba(255,107,107,.5)', 1, [4,3]);
+  }
+
+  var y2 = 330;
+  txt('cp.async', 70, y2 - 22, {size:13, color:GR, weight:'600'});
+  box(70, y2, bw, bh, {fill:'rgba(232,196,106,.14)', stroke:YL, r:6});
+  txt('显存', 70 + bw/2, y2 + bh/2, {size:13, align:'center'});
+  box(510, y2, bw, bh, {fill:'rgba(72,213,151,.12)', stroke:GR, r:6});
+  txt('共享内存', 510 + bw/2, y2 + bh/2, {size:13, align:'center'});
+  if (p > 0.3) arrow(220, y2 + bh/2, 510, y2 + bh/2, GR, 2);
+  txt('一条指令直连：不经过寄存器，warp 发完就走', 240, y2 - 2, {size:11.5, color:GR});
+
+  if (p > 0.75){
+    txt('省下的不只是 8 个寄存器/线程，还有"STS 必须等数据"这段硬等待', 70, 440, {size:12.5, color:T1});
+    txt('代价：它只搬字节，float→half 的转换做不了 —— 输入必须在显存里已经是 half', 70, 468, {size:12, color:T2});
+    txt('粒度硬要求：一次 16 B（8 个 half / 4 个 float），源和目的都要 16 B 对齐', 70, 494, {size:12, color:T2});
+  }
+}
+
+/* 幕 2：三级流水 */
+function s2(p){
+  txt('② 三级流水：搬运、算、算，三条腿交替落地', 60, 54, {size:20, weight:'600'});
+  txt('prologue 先填 2 块；之后每轮：等前一块到手 → 算 → 把第 kb+2 块发出去', 60, 86, {size:12, color:T2});
+
+  var AX = 150, AW = 780, cell = 44, y0 = 150, rh = 26, gap = 8;
+  var N = 12;
+  line(AX, y0 - 16, AX + AW, y0 - 16, LINE, 1);
+  txt('时间 →', AX + AW, y0 - 26, {size:11, color:T3, align:'right'});
+
+  var rows = [
+    {n:'块 0 的搬运', idx:0, c:YL, f:'rgba(232,196,106,.18)'},
+    {n:'块 1 的搬运', idx:1, c:YL, f:'rgba(232,196,106,.18)'},
+    {n:'块 2 的搬运', idx:2, c:YL, f:'rgba(232,196,106,.14)'},
+    {n:'mma 算',     idx:'m', c:GR, f:'rgba(72,213,151,.2)'}
+  ];
+
+  for (var r = 0; r < 4; r++){
+    txt(rows[r].n, AX - 12, y0 + r*(rh+gap) + rh/2, {size:11, color:T2, align:'right'});
+    box(AX, y0 + r*(rh+gap), AW, rh, {fill:'rgba(255,255,255,.02)', stroke:LINE, r:3});
+  }
+
+  var now = N * clamp(p * 1.1, 0, 1);
+  for (var k = 0; k < 6; k++){
+    var t0i = k * 2, dur = 2;
+    /* 搬运块 k 占 slot k（3 个槽轮转） */
+    var rowI = k % 3;
+    box(AX + t0i*cell, y0 + rowI*(rh+gap), Math.min(dur, now - t0i)*cell, rh,
+        {fill:'rgba(232,196,106,.18)', stroke:YL, r:3});
+    if (now > t0i && (Math.min(dur, now-t0i))*cell > 46)
+      txt('搬块 ' + k, AX + t0i*cell + 30, y0 + rowI*(rh+gap) + rh/2, {size:10, color:T1});
+
+    var t1i = t0i + 0.6, dur1 = 1.6;
+    box(AX + t1i*cell, y0 + 3*(rh+gap), Math.min(dur1, now - t1i)*cell, rh,
+        {fill:'rgba(72,213,151,.2)', stroke:GR, r:3});
+    if (now > t1i && (Math.min(dur1, now - t1i))*cell > 46)
+      txt('算块 ' + k, AX + t1i*cell + 30, y0 + 3*(rh+gap) + rh/2, {size:10, color:T1});
+  }
+
+  txt('三条腿一旦排开，只要"搬"不比"算"慢太多，整条线就没有洞', 60, 320, {size:13, color:T1});
+  txt('为什么要 3 个槽：算块 k 的时候，块 k+1 已经到齐、块 k+2 正在飞 —— 槽太少就回到两跳等待', 60, 348, {size:12.5, color:T2});
+  if (p > 0.8){
+    txt('注意每一行都只有一小段是亮的，其余是"这层此刻空闲"：GPU 的时间就是这么被拼起来的', 60, 400, {size:12.5, color:YL});
+  }
+}
+
+/* 幕 3：级数 vs 占用率 */
+function s3(p){
+  txt('③ 级数越多越深，但共享内存会把占用率挤掉', 60, 54, {size:20, weight:'600'});
+  txt('共享内存每个 SM 只有 100 KB，单 block 上限 48 KB；每块 C 的累加器还要占寄存器', 60, 86, {size:12, color:T2});
+
+  function drawCase(x0, title, kb, blocks, warps, col){
+    txt(title, x0, 140, {size:13, color:col, weight:'600'});
+    txt('单 block 共享内存 ' + kb + ' KB', x0, 166, {size:11.5, color:T2});
+    txt('每 SM 装 ' + blocks + ' 个 block = ' + warps + ' warp', x0, 188, {size:12.5, color:col});
+    for (var i = 0; i < 48; i++){
+      var r = Math.floor(i / 12), c = i % 12;
+      var on = i < warps;
+      box(x0 + c*30, 220 + r*30, 26, 26,
+          {fill: on ? 'rgba(72,213,151,.18)' : 'rgba(255,255,255,.03)', stroke: on ? GR : LINE, r:3});
+    }
+    txt('/48 warp', x0, 220 + 4*30 + 14, {size:11, color:T3});
+  }
+  drawCase(120, '3 级 × KSTEP16', '26', 2, 32, GR);
+  drawCase(560, '4 级 × KSTEP16', '34.8', 1, 16, RD);
+
+  if (p > 0.7){
+    txt('实测：3 级 6.51 ms（66.7% 占用率）  4 级 6.93 ms（33%）  —— 多一级流水，换掉一半 warp', 60, 400, {size:13, color:T1});
+    txt('这就是第 15 章那个天平又翻了一次：你以为在加深流水，其实在减人手', 60, 428, {size:12.5, color:T2});
+    txt('判据：级数 × 单级 smem 要和"100 KB / 48KB 上限"一起算，别只算流水深度', 60, 456, {size:12, color:YL});
+  }
+}
+
+/* 幕 4：实测四柱 */
+function s4(p){
+  txt('④ 实测：6.51 ms，是 ch15 的 2.93 倍', 60, 54, {size:20, weight:'600'});
+  txt('N=4096，输入已是 half；6 次取最快', 60, 86, {size:12, color:T2});
+
+  var arr = [
+    {n:'k32 ×2 级', v:8.83, t:'15.56', c:CY},
+    {n:'k16 ×3 级', v:6.51, t:'21.12', c:GR},
+    {n:'128×256 k16 ×2', v:10.61, t:'12.96', c:YL},
+    {n:'k16 ×4 级', v:6.93, t:'19.84', c:BL}
+  ];
+  var base = 400, scale = 14, bwd = 140, gp = 42;
+  var x0 = (W_ - (arr.length*bwd + (arr.length-1)*gp)) / 2;
+
+  var ycp = base - 4.4 * scale;
+  line(110, ycp, 910, ycp, 'rgba(72,213,151,.45)', 1, [4,4]);
+  txt('算力地板 4.4 ms', 975, ycp + 12, {size:10.5, color:GR, align:'right'});
+
+  for (var i = 0; i < arr.length; i++){
+    var k = clamp(p*(arr.length + 0.5) - i, 0, 1);
+    if (k <= 0) continue;
+    var h = arr[i].v * scale;
+    var x = x0 + i*(bwd+gp);
+    box(x, base - h*k, bwd, h*k, {fill:'rgba(255,255,255,.05)', stroke:arr[i].c, lw:1.5, r:6});
+    txt(arr[i].v.toFixed(2) + ' ms', x + bwd/2, base - h + 18, {size:13, color:arr[i].c, align:'center', weight:'600'});
+    txt(arr[i].t + ' TFLOP/s', x + bwd/2, base - h + 38, {size:10.5, color:T2, align:'center'});
+    txt(arr[i].n, x + bwd/2, base + 20, {size:11, color:T2, align:'center'});
+  }
+
+  if (p > 0.8){
+    txt('阶梯太长，记住三个点就够：19.04（ch15）→ 10.13（ch17）→ 6.51（ch18）', 60, 452, {size:13, color:T1});
+    txt('6.51 ms = 21.12 TFLOP/s，约是"按 4 倍估的峰值"的 68%；剩下的是 ldmatrix 的 bank 与尾波', 60, 476, {size:12, color:T2});
+  }
+}
+
+/* ============ 主循环 ============ */
+var scenes = [
+  { dur: 7, nt: '两条指令压成一条', np: '旧做法要 LDG 再 STS，两个坑：STS 必须等 LDG 的数据到齐才能写（等待没消失，只是被提前），而且中间那趟寄存器白占了 8 个/线程。cp.async 让硬件直接写共享内存：一条指令、不占寄存器、warp 发完立刻走。它的限制很硬——只搬字节，一次 16 B，float 转 half 得在进显存前做完。' },
+  { dur: 7, nt: '三级流水怎么排', np: 'prologue 先填满 2 个槽；每轮只做三件事：等第 kb 块到齐（__pipeline_wait_prior）、算它、把第 kb+2 块发出去（__pipeline_commit）。三个槽的目的：算块 k 的时候，块 k+1 已经就位、块 k+2 正在飞。槽少于 3 就会回到"发完就等"。' },
+  { dur: 7, nt: '级数是双刃剑', np: '每加一级，就要多一份共享内存：3 级 26 KB 还能装 2 个 block（32 warp），4 级 34.8 KB 只剩 1 个 block（16 warp）。所以多一级流水反而少了 16 个 warp 去藏延迟 —— 实测 4 级 6.93 ms 比 3 级 6.51 ms 慢。' },
+  { dur: 8, nt: '实测：6.51 ms', np: '四组：k32 ×2 级 8.83（单 block，78 寄存器）、k16 ×3 级 6.51（64 寄存器、2 block、21.12 TFLOP/s）、128×256 k16 ×2 级 10.61（116 寄存器、单 block）、k16 ×4 级 6.93（单 block）。同一套硬件，配置一换差 63%。' }
+];
+
+var idx = 0, t0 = 0, playing = true;
+var tabs = [document.getElementById('b0'), document.getElementById('b1'),
+            document.getElementById('b2'), document.getElementById('b3')];
+var nt = document.getElementById('nt'), npEl = document.getElementById('np');
+var progI = document.querySelector('.prog i');
+var cnt = document.getElementById('cnt');
+
+function go(i, stop){
+  idx = ((i % scenes.length) + scenes.length) % scenes.length;
+  t0 = performance.now();
+  if (stop){ playing = false; }
+  for (var q = 0; q < tabs.length; q++) tabs[q].className = q === idx ? 'on' : '';
+  nt.textContent = scenes[idx].nt;
+  npEl.textContent = scenes[idx].np;
+  cnt.textContent = (idx+1) + ' / ' + scenes.length;
+  draw(0);
+}
+
+function draw(t){
+  ctx.clearRect(0, 0, W_, H);
+  if (idx === 0) s1(t);
+  else if (idx === 1) s2(t);
+  else if (idx === 2) s3(t);
+  else s4(t);
+}
+
+function loop(now){
+  if (!t0) t0 = now;
+  var p = ((now - t0) / 1000) / scenes[idx].dur;
+  p = p > 1 ? 1 : p;
+  draw(p);
+  progI.style.width = (p*100) + '%';
+  requestAnimationFrame(loop);
+}
+
+document.getElementById('prev').onclick = function(){ go(idx-1); };
+document.getElementById('next').onclick = function(){ go(idx+1); };
+document.getElementById('play').onclick = function(){
+  playing = !playing;
+  this.textContent = playing ? '❚❚' : '▶';
+};
+window.addEventListener('keydown', function(e){
+  if (e.key === ' '){ e.preventDefault(); go(idx+1); }
+  if (e.key === 'ArrowRight') go(idx+1);
+  if (e.key === 'ArrowLeft') go(idx-1);
+});
+
+go(0);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
