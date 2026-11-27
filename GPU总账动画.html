@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU 段总账 · 动画</title>
+<style>
+  :root{--bg:#0b1020;--panel:#131a2e;--line:#22304d;--fg:#e8eefc;--dim:#8ea0c2;
+        --a:#4ea8ff;--b:#f7c948;--c:#5ee0a0;--d:#ff7d7d;--e:#b98bff;}
+  *{box-sizing:border-box}
+  body{margin:0;color:var(--fg);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+       background:radial-gradient(1200px 700px at 15% 0%,#16203a 0%,var(--bg) 60%);}
+  .wrap{max-width:1240px;margin:0 auto;padding:20px 20px 32px}
+  header h1{font-size:20px;margin:0 0 4px}
+  header p{margin:0;color:var(--dim);font-size:13px;line-height:1.6}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 12px;position:sticky;top:0;z-index:5;
+        background:linear-gradient(180deg,rgba(11,16,32,.96),rgba(11,16,32,.75));padding:8px 0}
+  .tab{border:1px solid var(--line);background:#111827;color:var(--dim);padding:7px 14px;border-radius:999px;
+       font-size:13px;cursor:pointer;transition:.2s}
+  .tab.on{border-color:var(--a);color:#fff;background:#15325c;box-shadow:0 0 0 3px rgba(78,168,255,.15)}
+  .stage{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  canvas{display:block;width:100%;height:auto;touch-action:none;cursor:default}
+  .cap{padding:12px 16px 16px;font-size:13.5px;line-height:1.75;color:var(--dim);min-height:76px;border-top:1px solid var(--line)}
+  .cap b{color:var(--fg)}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--dim)}
+  button.mini{background:#111827;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:6px 12px;cursor:pointer;font-size:13px}
+  .hint{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>GPU 段总账：159.56 ms → 5.25 ms，六刀砍在哪</h1>
+    <p>第 10–19 章的八个实测台阶，一次摊在一张图上：每一刀解掉的是哪堵墙，最后 5.25 ms 时四堵墙各自还剩多少余量。</p>
+  </header>
+  <div class="tabs" id="tabs"></div>
+  <div class="stage">
+    <canvas id="cv" width="1200" height="640"></canvas>
+    <div class="cap" id="cap"></div>
+  </div>
+  <div class="ctrl">
+    <button class="mini" id="play">暂停</button>
+    <button class="mini" id="prev">上一幕</button>
+    <button class="mini" id="next">下一幕</button>
+    <span class="hint">空格暂停 · ←→ 切幕</span>
+  </div>
+</div>
+<script>
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const W = 1200, H = 640;
+const C = {a:'#4ea8ff', b:'#f7c948', c:'#5ee0a0', d:'#ff7d7d', e:'#b98bff', dim:'#8ea0c2', fg:'#e8eefc', line:'#22304d'};
+
+let scene = 0, playing = true, t0 = performance.now()/1000, frozen = 0;
+
+function font(s,w){ ctx.font = (w?w+' ':'') + s + 'px "Noto Sans SC","PingFang SC",system-ui,sans-serif'; }
+function text(s,x,y,size,color,align,weight){
+  font(size, weight||''); ctx.fillStyle = color||C.fg;
+  ctx.textAlign = align||'left'; ctx.textBaseline='middle'; ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,fill,stroke,r){
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,r===undefined?10:r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+function arrow(x1,y1,x2,y2,color,width){
+  ctx.strokeStyle=color; ctx.lineWidth=width||2;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  const ang=Math.atan2(y2-y1,x2-x1), s=7;
+  ctx.beginPath(); ctx.moveTo(x2,y2);
+  ctx.lineTo(x2-s*Math.cos(ang-0.4), y2-s*Math.sin(ang-0.4));
+  ctx.lineTo(x2-s*Math.cos(ang+0.4), y2-s*Math.sin(ang+0.4));
+  ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+}
+const ease = p => p<0.5 ? 2*p*p : 1-Math.pow(-2*p+2,2)/2;
+
+/* ================= 幕1：八个台阶 ================= */
+const STEPS = [
+  {v:159.56, tag:'朴素', note:'每步从显存读 2 个元素', wall:'带宽', c:'#8ea0c2'},
+  {v:131.28, tag:'分块 32', note:'共享内存拦重复读', wall:'带宽', c:'#8ea0c2'},
+  {v:26.18,  tag:'reg8', note:'8×8 留在寄存器，指令掉 8 倍', wall:'指令', c:'#4ea8ff'},
+  {v:19.04,  tag:'双缓冲', note:'搬和算同时跑', wall:'延迟', c:'#4ea8ff'},
+  {v:17.20,  tag:'张量核', note:'一条 HMMA = 4096 乘加', wall:'指令', c:'#b98bff'},
+  {v:10.13,  tag:'预取+16w', note:'治「等共享内存」', wall:'给养', c:'#b98bff'},
+  {v:6.51,   tag:'cp.async', note:'搬数据不再过寄存器', wall:'指令+延迟', c:'#5ee0a0'},
+  {v:5.25,   tag:'4×2 8w', note:'一条 ldmatrix 喂 8 次 MMA', wall:'指令', c:'#f7c948'}
+];
+function s1(p){
+  text('八级台阶：每一刀都只解掉一堵墙', 60, 46, 20, C.fg, 'left', '600');
+  text('横轴是版本，纵轴是 log 时间（否则 159 和 5 在一张图上没法看）', 60, 74, 14, C.dim);
+
+  const X0=110, XW=1010, base=458, TOP=132;
+  const lg = v => Math.log(v);           // 线性映射 log 时间
+  const lo = lg(159.56), hi = lg(4.4);
+  const yOf = v => TOP + (base-TOP) * ( (lo - lg(v)) / (lo - hi) );
+
+  // 参考线
+  ctx.setLineDash([6,6]); ctx.lineWidth=1.3;
+  ctx.strokeStyle='rgba(94,224,160,.45)';
+  ctx.beginPath(); ctx.moveTo(X0-40, yOf(4.4)); ctx.lineTo(X0+XW, yOf(4.4)); ctx.stroke();
+  ctx.setLineDash([]);
+  text('地板 4.4 ms', X0+2, yOf(4.4)+15, 11.5, C.c, 'left');
+
+  const n = STEPS.length, BW = 90, GAP = (XW - n*BW)/(n-1);
+  const t = Math.min(1, p*2.2);
+  STEPS.forEach((s,i)=>{
+    const x = X0 + i*(BW+GAP);
+    const k = Math.min(1, Math.max(0, t*(n/1.0) - i));   // 逐个长出来
+    const h = (base - yOf(s.v)) * Math.min(1, k*1.2+0.02);
+    const on = i===STEPS.length-1;
+    box(x, base-h, BW, h, on?'rgba(247,201,72,.85)':'rgba(78,168,255,.42)', on?'#f7c948':'rgba(78,168,255,.7)', 6);
+    if(k>0.05) text(s.v.toFixed(2), x+BW/2, base-h-14, 12.5, on?C.b:C.fg, 'center', on?'600':'');
+    text(s.tag, x+BW/2, base+18, 12, on?C.b:'#a9b8d4', 'center');
+    if(k>0.05) text(s.note.length>14? s.note.slice(0,13)+'…' : s.note, x+BW/2, base+36, 10.5, C.dim, 'center');
+    if(k>0.05) text('解 '+s.wall, x+BW/2, base+53, 10.5, s.c, 'center');
+    // 连箭头
+    if(i<n-1 && k>0.8){ arrow(x+BW/2+BW*0.25, base-h+6, x+BW+GAP+BW*0.1, base-h-4, 'rgba(255,255,255,.12)', 1); }
+  });
+  // 折线
+  ctx.strokeStyle='rgba(232,238,252,.35)'; ctx.lineWidth=1.6;
+  ctx.beginPath();
+  STEPS.forEach((s,i)=>{ const x=X0+i*(BW+GAP)+BW/2, y=yOf(s.v); i? ctx.lineTo(x,y):ctx.moveTo(x,y); });
+  ctx.stroke();
+
+  if(p>0.62){
+    ctx.globalAlpha = Math.min(1,(p-0.62)/0.3);
+    box(110, 566, 1010, 58, 'rgba(247,201,72,.10)','rgba(247,201,72,.4)',12);
+    text('30.4× 的真相：前面 3 刀砍的是「字节」，中间 2 刀砍「指令」，最后 3 刀砍「给养与延迟」', 136, 595, 14.5, C.fg);
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ================= 幕2：5.25 ms 时四堵墙的余量 ================= */
+function s2(p){
+  text('5.25 ms 这一刻，四堵墙各自站哪儿', 60, 46, 20, C.fg,'left','600');
+  text('同一个数抄四个口径：算力、供给、占用率、延迟预算', 60, 74, 14, C.dim);
+
+  const cards = [
+    {t:'算力（张量核）', big:'4.4 ms', sub:'实测 5.25 → 用了地板的 84%',
+     msg:'CC8.9 的 fp16 峰值按 31 TFLOP/s 估，2N³ 除下来是 4.4 ms。这是唯一真地板。', c:C.c, fill:'rgba(94,224,160,.10)'},
+    {t:'供给（L2 → SM）', big:'410 GB/s', sub:'2.15 GB ÷ 5.25 ms',
+     msg:'A、B 各被读 32 遍，共 2.15 GB；DRAM 只有 248.5 GB/s，所以这 410 GB/s 里大头是 L2 命中兜的。', c:C.a, fill:'rgba(78,168,255,.10)'},
+    {t:'占用率', big:'16 warp', sub:'33.3%（2 blk × 8 warp）',
+     msg:'靠「每 warp 8 个累加片段」换来的指令密度；延迟隐藏不够的部分由三级流水兜住。', c:C.b, fill:'rgba(247,201,72,.10)'},
+    {t:'延迟预算', big:'137 warp 才够', sub:'2,181 扇区 ÷ 16 扇区/warp',
+     msg:'纯粹靠并行度要 137 个 warp，实际只有 16 个 —— cp.async 把「等」变成了「后台搬」。', c:C.d, fill:'rgba(255,125,125,.08)'}
+  ];
+
+  const t = Math.min(1, p*2.4);
+  cards.forEach((cd,i)=>{
+    const x = 70 + (i%2)*540, y = 120 + Math.floor(i/2)*215;
+    const k = Math.min(1, Math.max(0, t*4 - i));
+    ctx.globalAlpha = 0.15 + 0.85*k;
+    box(x, y, 500, 200, cd.fill, cd.c+'66', 14);
+    text(cd.t, x+22, y+26, 15, C.fg, 'left','600');
+    text(cd.big, x+22, y+74, 30, cd.c, 'left','700');
+    text(cd.sub, x+22, y+104, 12.5, C.dim);
+    // 自动换行（按字节宽度切，避免中文断在词中间）
+    let buf = '', line = 0;
+    for(const ch of cd.msg){
+      font(12.5); 
+      if(ctx.measureText(buf+ch).width > 440 || ch === '。'){
+        text(buf+ch, x+22, y+130+line*22, 12.5, '#b9c6de'); buf=''; line++;
+        if(line>2) break;
+      } else buf += ch;
+    }
+    if(buf && line<3) text(buf, x+22, y+130+line*22, 12.5, '#b9c6de');
+    ctx.globalAlpha = 1;
+  });
+
+  if(p>0.55){
+    ctx.globalAlpha=Math.min(1,(p-0.55)/0.35);
+    text('结论：算力和供给同时贴边 —— 再往下压只能省「指令」和「smem→reg 的搬运」，不能指望多读少读。', 70, 596, 14.5, C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ================= 幕3：判据图（决策树） ================= */
+function s3(p){
+  text('判据图：卡住了先量哪一堵墙，再拿哪个旋钮', 60, 46, 20, C.fg,'left','600');
+  text('顺序不能反：先确认「不是带宽」，再谈指令和占用率', 60, 74, 14, C.dim);
+
+  const nodes = [
+    {x:70,  y:120, w:250, h:86, t:'① 先看带宽曲线', s:'GB/s 打平了吗？', c:C.a},
+    {x:390, y:120, w:250, h:86, t:'② 再看指令量', s:'每条指令干几个乘加？', c:C.b},
+    {x:710, y:120, w:250, h:86, t:'③ 再看给养', s:'ldmatrix 喂得上吗？', c:C.e},
+    {x:1030,y:120, w:120, h:86, t:'④ 占用率', s:'只当预算', c:C.c}
+  ];
+  const t = Math.min(1, p*2.2);
+  nodes.forEach((n,i)=>{
+    const k = Math.min(1, Math.max(0, t*4-i));
+    ctx.globalAlpha = 0.2+0.8*k;
+    box(n.x, n.y, n.w, n.h, 'rgba(255,255,255,.04)', n.c+'77', 12);
+    text(n.t, n.x+16, n.y+28, 14.5, C.fg, 'left','600');
+    text(n.s, n.x+16, n.y+56, 12.5, C.dim);
+    ctx.globalAlpha = 1;
+    if(i<3) arrow(n.x+n.w+10, n.y+43, nodes[i+1].x-10, n.y+43, 'rgba(255,255,255,.2)', 1.5);
+  });
+
+  const rows = [
+    ['带宽打平了', '停止加 warp；再喊「多加线程」只会排队', C.a],
+    ['每条指令 <1 个乘加', '换张量核 / 上寄存器块（reg8、32×64 warp tile）', C.b],
+    ['ldmatrix 占比高', '加 warp、预取、cp.async、改 warp 形状', C.e],
+    ['只有 16–32 warp', '先算 65536÷(regs×线程)；不够就别谈占用率', C.c]
+  ];
+  const t2 = Math.max(0, (p-0.45)/0.55);
+  ctx.globalAlpha = Math.min(1, t2*1.8);
+  rows.forEach((r,i)=>{
+    const y = 250 + i*72;
+    box(70, y, 1080, 60, 'rgba(255,255,255,.03)', C.line, 10);
+    text(r[0], 96, y+30, 13.5, r[2], 'left','600');
+    text('→', 400, y+30, 15, C.dim);
+    text(r[1], 430, y+30, 13.5, C.fg);
+  });
+  ctx.globalAlpha=1;
+  if(p>0.8){
+    ctx.globalAlpha=Math.min(1,(p-0.8)/0.2);
+    text('这四行就是第 13–19 章全部试错的压缩版；第 19 章赢的那一刀，落在第二行。', 96, 566, 13.5, C.dim);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* ================= 幕4：寄存器 × 线程 = 65536（可拖） ================= */
+let regs = 110, thr = 256, dragging = false;
+function s4(p){
+  text('一个 SM 的天平：寄存器 × 线程 ≤ 65536', 60, 46, 20, C.fg,'left','600');
+  text('拖下面的滑杆：同一个 kernel，改「每线程寄存器」和「线程数」，看 block/SM 怎么塌', 60, 74, 14, C.dim);
+
+  const bps = Math.floor(65536 / (regs*thr));      // 寄存器允许的 block
+  const warps = Math.min(48, bps * (thr/32));      // 每 SM warp（上限 48）
+  const occ = warps/48;
+
+  // 天平左：寄存器总量占用
+  const BX=110, BW=980, top=150;
+  text('寄存器', BX, top-16, 13, C.dim);
+  box(BX, top, BW, 26, 'rgba(255,255,255,.05)', null, 6);
+  const used = Math.min(1, (regs*thr*bps)/65536);
+  box(BX, top, BW*used, 26, 'rgba(185,139,255,.55)', null, 6);
+  text((regs*thr*bps).toLocaleString()+' / 65,536', BX+BW*used+12, top+13, 12.5, C.fg);
+
+  // 方块图：每个 block 一格
+  const y0 = 236;
+  for(let b=0;b<Math.max(4,bps+2);b++){
+    const x = BX + b*150;
+    const live = b<bps;
+    box(x, y0, 130, 96, live?'rgba(94,224,160,.14)':'rgba(255,255,255,.03)', live?'rgba(94,224,160,.6)':C.line, 8);
+    text('block '+(b+1), x+12, y0+20, 12, live?C.c:C.dim);
+    // 里面的 warp 小格
+    const nw = thr/32;
+    for(let k=0;k<nw;k++){
+      const cx = x+12 + (k%8)*14, cy = y0+34 + Math.floor(k/8)*12;
+      box(cx, cy, 10, 9, live?'rgba(247,201,72,.7)':'rgba(255,255,255,.08)', null, 2);
+    }
+    text(nw+' warp', x+12, y0+82, 11.5, C.dim);
+  }
+
+  // 大字结论
+  const CX = 820;
+  box(CX, 236, 330, 96, 'rgba(247,201,72,.10)', 'rgba(247,201,72,.45)', 12);
+  text('block/SM', CX+18, 264, 13, C.dim);
+  text(String(bps), CX+18, 300, 30, bps>=2?C.b:C.d, 'left','700');
+  text('驻留 warp '+warps+'（上限 48）', CX+120, 300, 13, C.fg);
+  text('占用率 '+Math.round(occ*100)+'%', CX+120, 322, 12.5, occ>=0.6?C.c:C.dim);
+
+  // 滑杆 1：寄存器
+  function slider(y, val, min, max, label, fmt, color){
+    const x0=110, w=790;
+    text(label, x0, y-18, 12.5, C.dim);
+    box(x0, y, w, 8, 'rgba(255,255,255,.06)', null, 4);
+    const t = (val-min)/(max-min);
+    box(x0, y, w*t, 8, color, null, 4);
+    ctx.beginPath(); ctx.arc(x0+w*t, y+4, 11, 0, Math.PI*2);
+    ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle='#fff'; ctx.lineWidth=2; ctx.stroke();
+    text(fmt(val), x0+w+20, y+4, 13, C.fg, 'left','600');
+    return {x0, w, y};
+  }
+  const sr = slider(470, regs, 40, 168, '每线程寄存器（regs）', v=>v+' 个', C.e);
+  const st = slider(560, thr, 128, 1024, '每 block 线程（threads）', v=>v+' 线程 = '+ (v/32) +' warp', C.a);
+
+  // 提示
+  text('65536 ÷ (' + regs + ' × ' + thr + ') = ' + (65536/(regs*thr)).toFixed(2) + ' → 取整 ' + bps + ' 块',
+       110, 612, 13.5, C.fg);
+  cv._sliders = [sr, st];
+}
+function s4down(e){
+  const r = cv.getBoundingClientRect();
+  const x = (e.clientX-r.left) * (W/r.width), y = (e.clientY-r.top) * (H/r.height);
+  if(scene!==3) return;
+  [['r',470],['t',560]].forEach(([k,sy])=>{
+    if(Math.abs(y-sy-4) < 40){ dragging = k; }
+  });
+  if(dragging) s4move(e);
+}
+function s4move(e){
+  if(!dragging) return;
+  const r = cv.getBoundingClientRect();
+  const x = ((e.clientX-r.left) * (W/r.width) - 110) / 790;
+  const v = Math.max(0, Math.min(1, x));
+  if(dragging==='r') regs = Math.round(40 + v*(168-40));
+  if(dragging==='t') thr = Math.round((128 + v*(1024-128))/32)*32;
+  frozen = 30; playing = false;
+}
+cv.addEventListener('pointerdown', e=>{ s4down(e); cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', s4move);
+cv.addEventListener('pointerup', ()=>{ dragging = false; });
+
+/* ================= 幕5：结账 ================= */
+function s5(p){
+  text('结账：这台 4060 上，矩阵乘法还剩多少空间', 60, 46, 20, C.fg,'left','600');
+
+  const items = [
+    ['159.56 → 5.25 ms', '30.4×', '六刀：分块、寄存器块、双缓冲、张量核、预取+16w、cp.async+形状'],
+    ['26.16 TFLOP/s', '84% 峰值', '按 31 TFLOP/s 估；cuBLAS 在同卡上通常能到 90% 上下'],
+    ['离地板 0.85 ms', '4.4 ms', '差的是 swizzle（bank 冲突）与更细的 warp 形状'],
+    ['正确性', '0.00000', '修完尾拍竞态后 10 组配置全部通过 double 校验']
+  ];
+  const t = Math.min(1, p*2.2);
+  items.forEach((it,i)=>{
+    const k = Math.min(1, Math.max(0, t*4-i));
+    const y = 110 + i*105;
+    ctx.globalAlpha = 0.2 + 0.8*k;
+    box(70, y, 1060, 88, 'rgba(255,255,255,.035)', C.line, 12);
+    text(it[0], 96, y+30, 15, C.fg, 'left','600');
+    text(it[1], 96, y+62, 22, i===0?C.b:(i===3?C.c:C.a), 'left','700');
+    text(it[2], 420, y+46, 13, '#b9c6de');
+    ctx.globalAlpha = 1;
+  });
+
+  if(p>0.7){
+    ctx.globalAlpha = Math.min(1,(p-0.7)/0.25);
+    box(70, 540, 1060, 84, 'rgba(78,168,255,.10)','rgba(78,168,255,.4)',12);
+    text('一句话收住 GPU 段：带宽决定「最少要多久」，指令决定「你多快就撞墙」，', 96, 568, 14.5, C.fg);
+    text('占用率只是延迟隐藏的预算 —— 预算够用时，把它换成指令密度更划算。', 96, 596, 14.5, C.dim);
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ================= 场景表 ================= */
+const scenes = [
+  {t:'1 · 八级台阶', draw:s1, cap:'<b>八个实测台阶，每一刀只解掉一堵墙。</b> 前两刀（分块、reg8）砍的是「每字节干的活太少」，中间两刀（双缓冲、张量核）砍「指令太多」，最后三刀（预取+16w、cp.async、形状）砍「给养和延迟」。纵轴用 log，否则 159 和 5.25 没法同框。'},
+  {t:'2 · 四堵墙余量', draw:s2, cap:'<b>5.25 ms 时算力和供给同时贴边。</b> 张量核地板 4.4 ms、实测 5.25（84%）；L2→SM 要 410 GB/s（DRAM 只有 248.5，靠 L2 命中兜）。占用率只剩 33%，延迟账本来要 137 warp 才够，是 cp.async 把「等」变成了「后台搬」。'},
+  {t:'3 · 判据图', draw:s3, cap:'<b>以后卡住就按这个顺序量。</b> 先确认带宽是否打平（打平再加线程只是排队）→ 再看每条指令干几个乘加（<1 就上张量核或寄存器块）→ 再看 ldmatrix 占比（高就加 warp、预取、改形状）→ 最后才看占用率。第 19 章赢的那一刀落在第二行。'},
+  {t:'4 · 寄存器天平', draw:s4, cap:'<b>拖滑杆：65536 ÷ (regs × threads) 就是 block/SM 的硬天花板。</b> 110×256 → 2.3，取 2 块；62×512 → 2.06，也取 2 块。所以「8 warp 的 110 寄存器」和「16 warp 的 62 寄存器」占的驻留 warp 数不同，但都能装 2 块 —— 这就是第 19 章敢用少 warp 换指令密度的底气。'},
+  {t:'5 · 结账', draw:s5, cap:'<b>30.4×，84% 峰值，离地板 0.85 ms。</b> 剩下这点空间只够 swizzle（bank 冲突）和更细的 warp 形状。正确性已经锁死：修完尾拍竞态，10 组配置全部 double 校验 0.00000。'}
+];
+
+/* ================= 交互 ================= */
+const tabs = document.getElementById('tabs'), capEl = document.getElementById('cap');
+scenes.forEach((s,i)=>{
+  const b = document.createElement('button');
+  b.className='tab'+(i===0?' on':''); b.textContent=s.t;
+  b.onclick = ()=> go(i,false);
+  tabs.appendChild(b);
+});
+function go(n, freeze){
+  scene = (n+scenes.length)%scenes.length;
+  t0 = performance.now()/1000;
+  if(freeze){ playing=false; frozen=30; }
+  [...tabs.children].forEach((b,i)=> b.classList.toggle('on', i===scene));
+  capEl.innerHTML = scenes[scene].cap;
+  document.getElementById('play').textContent = playing?'暂停':'播放';
+  cv.style.cursor = scene===3 ? 'ew-resize' : 'default';
+}
+document.getElementById('prev').onclick=()=>go(scene-1,false);
+document.getElementById('next').onclick=()=>go(scene+1,false);
+document.getElementById('play').onclick=()=>{
+  playing=!playing; if(playing) t0=performance.now()/1000;
+  document.getElementById('play').textContent = playing?'暂停':'播放';
+};
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space'){ e.preventDefault(); document.getElementById('play').click(); }
+  if(e.code==='ArrowRight') go(scene+1,false);
+  if(e.code==='ArrowLeft') go(scene-1,false);
+});
+
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.03)'; ctx.lineWidth=1;
+  for(let x=0;x<W;x+=60){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for(let y=0;y<H;y+=60){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  const t = playing ? (performance.now()/1000 - t0) : frozen;
+  const p = Math.min(1, (t % 14)/11);
+  scenes[scene].draw(p, t);
+  requestAnimationFrame(loop);
+}
+go(0,false);
+loop();
+window.__go = go;
+window.__freeze = ()=>{ playing=false; frozen=30; };
+</script>
+</body>
+</html>
