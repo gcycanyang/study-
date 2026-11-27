@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第19章 形状扫描 · 动画</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#131a2e; --line:#22304d; --fg:#e8eefc; --dim:#8ea0c2;
+    --a:#4ea8ff; --b:#f7c948; --c:#5ee0a0; --d:#ff7d7d; --e:#b98bff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 700px at 15% 0%,#16203a 0%,var(--bg) 60%);color:var(--fg);
+       font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;}
+  .wrap{max-width:1240px;margin:0 auto;padding:20px 20px 32px}
+  header h1{font-size:20px;margin:0 0 4px}
+  header p{margin:0;color:var(--dim);font-size:13px;line-height:1.6}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 12px;position:sticky;top:0;z-index:5;
+        background:linear-gradient(180deg,rgba(11,16,32,.96),rgba(11,16,32,.75));padding:8px 0}
+  .tab{border:1px solid var(--line);background:#111827;color:var(--dim);padding:7px 14px;border-radius:999px;
+       font-size:13px;cursor:pointer;transition:.2s}
+  .tab.on{border-color:var(--a);color:#fff;background:#15325c;box-shadow:0 0 0 3px rgba(78,168,255,.15)}
+  .stage{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  canvas{display:block;width:100%;height:auto}
+  .cap{padding:12px 16px 16px;font-size:13.5px;line-height:1.75;color:var(--dim);min-height:76px;border-top:1px solid var(--line)}
+  .cap b{color:var(--fg)}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--dim)}
+  button.mini{background:#111827;border:1px solid var(--line);color:var(--fg);border-radius:10px;
+              padding:6px 12px;cursor:pointer;font-size:13px}
+  .hint{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>第 19 章 · 形状扫描：把 128×128 切成几个 warp</h1>
+    <p>同一套 cp.async 三级流水，只改「block tile / warp 网格 / 流水深度」，看带宽、寄存器、占用率、指令密度怎么互相牵制。实测 RTX 4060 Laptop（24 SM）。</p>
+  </header>
+  <div class="tabs" id="tabs"></div>
+  <div class="stage">
+    <canvas id="cv" width="1200" height="640"></canvas>
+    <div class="cap" id="cap"></div>
+  </div>
+  <div class="ctrl">
+    <button class="mini" id="play">暂停</button>
+    <button class="mini" id="prev">上一幕</button>
+    <button class="mini" id="next">下一幕</button>
+    <span class="hint">空格暂停 · ←→ 切幕</span>
+  </div>
+</div>
+<script>
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const W = 1200, H = 640;
+
+const C = {a:'#4ea8ff', b:'#f7c948', c:'#5ee0a0', d:'#ff7d7d', e:'#b98bff', dim:'#8ea0c2', fg:'#e8eefc', line:'#22304d'};
+
+let scene = 0, playing = true, t0 = performance.now() / 1000, frozen = 0;
+
+/* ---------- 小工具 ---------- */
+function font(s, w){ ctx.font = (w?w+' ':'') + s + 'px "Noto Sans SC","PingFang SC",system-ui,sans-serif'; }
+function text(s, x, y, size, color, align, weight){
+  font(size, weight||''); ctx.fillStyle = color || C.fg;
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+}
+function box(x,y,w,h,fill,stroke,r){
+  ctx.beginPath(); ctx.roundRect(x,y,w,h,r===undefined?10:r);
+  if(fill){ ctx.fillStyle = fill; ctx.fill(); }
+  if(stroke){ ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); }
+}
+function arrow(x1,y1,x2,y2,color,width){
+  ctx.strokeStyle = color; ctx.lineWidth = width||2;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  const ang = Math.atan2(y2-y1, x2-x1), s = 7;
+  ctx.beginPath();
+  ctx.moveTo(x2,y2);
+  ctx.lineTo(x2 - s*Math.cos(ang-0.4), y2 - s*Math.sin(ang-0.4));
+  ctx.lineTo(x2 - s*Math.cos(ang+0.4), y2 - s*Math.sin(ang+0.4));
+  ctx.closePath(); ctx.fillStyle = color; ctx.fill();
+}
+function grid(x,y,w,h,cols,rows,color,alpha,width){
+  ctx.strokeStyle = color; ctx.globalAlpha = alpha===undefined?1:alpha; ctx.lineWidth = width||1;
+  for(let i=0;i<=cols;i++){ ctx.beginPath(); ctx.moveTo(x + w*i/cols, y); ctx.lineTo(x + w*i/cols, y+h); ctx.stroke(); }
+  for(let j=0;j<=rows;j++){ ctx.beginPath(); ctx.moveTo(x, y + h*j/rows); ctx.lineTo(x + w, y + h*j/rows); ctx.stroke(); }
+  ctx.globalAlpha = 1;
+}
+const ease = p => p<0.5 ? 2*p*p : 1-Math.pow(-2*p+2,2)/2;
+
+/* ---------- 幕 1：两种切法 ---------- */
+function s1(p){
+  text('128×128 的 block tile，可以切成 16 个 warp，也可以切成 8 个 warp', 60, 46, 20, C.fg, 'left', '600');
+  text('切法只改「谁算哪一块」，Shared Memory 里那张 128×128 的图完全不变', 60, 74, 14, C.dim);
+
+  const grow = ease(Math.min(1, p*1.6));
+
+  // 左：4×4 = 16 warp，每块 32×32
+  const LX = 70, LY = 120, S = 300;
+  text('16 warp（4×4）：每 warp 32×32', LX, LY-16, 15, C.a, 'left', '600');
+  box(LX-6, LY-6, S+12, S+12, null, C.line, 8);
+  grid(LX, LY, S, S, 4, 4, C.line, .8);
+  for(let i=0;i<4;i++)for(let j=0;j<4;j++){
+    const k = i*4+j, on = 1 - Math.min(1, Math.abs((p*16)%16 - k)/6);
+    box(LX + S*i/4 + 3, LY + S*j/4 + 3, S/4-6, S/4-6, 'rgba(78,168,255,'+(0.06+0.16*on)+')', null, 5);
+  }
+  text('每 warp 累加片段 2×2 = 4 个', LX, LY+S+28, 13, C.dim);
+  text('寄存器 62 · 512 线程 · 2 blk/SM', LX, LY+S+50, 13, C.dim);
+
+  // 右：4×2 = 8 warp，每块 32×64
+  const RX = 560;
+  text('8 warp（4×2）：每 warp 32×64', RX, LY-16, 15, C.b, 'left', '600');
+  box(RX-6, LY-6, S+12, S+12, null, C.line, 8);
+  grid(RX, LY, S, S, 4, 4, C.line, .8);
+  for(let i=0;i<4;i++)for(let j=0;j<2;j++){
+    const k = i*2+j, on = 1 - Math.min(1, Math.abs((p*16)%16 - k)/6);
+    box(RX + S*i/4 + 3, LY + S*j/2 + 3, S/4-6, S/2-6, 'rgba(247,201,72,'+(0.06+0.16*on)+')', null, 5);
+  }
+  text('每 warp 累加片段 2×4 = 8 个（翻倍）', RX, LY+S+28, 13, C.dim);
+  text('寄存器 110 · 256 线程 · 2 blk/SM', RX, LY+S+50, 13, C.dim);
+
+  arrow(LX+S+30, LY+S/2, RX-40, LY+S/2, C.e, 2);
+
+  // 底部一行结论渐显
+  const a2 = Math.max(0, (p-.45)/.55);
+  ctx.globalAlpha = Math.min(1, a2*1.6);
+  box(70, 540, 1060, 64, 'rgba(185,139,255,.10)', 'rgba(185,139,255,.45)', 12);
+  text('同一块 128×128，warp 从 16 个减到 8 个：每个 warp 的 tile 从 32×32 变成 32×64，', 96, 566, 15, C.fg);
+  text('它一次要搬的 A 片段不变、B 片段翻倍 —— 用寄存器换复用。', 96, 590, 15, C.dim);
+  ctx.globalAlpha = 1;
+  if(grow < 1) {} // 保留呼吸
+}
+
+/* ---------- 幕 2：四个指标互相牵制 ---------- */
+function s2(p){
+  text('warp 变少、寄存器变多，为什么反而更快？', 60, 46, 20, C.fg, 'left', '600');
+  text('看四条曲线：占用率↓、指令密度↑、共享内存给养↓、带宽按住不动', 60, 74, 14, C.dim);
+
+  const rows = [
+    {name:'占用率（驻留 warp）', v16:32, v8:16, unit:'warp', max:40, color:C.a,
+     note:'16 warp×2 blk = 32 warp（66.7%）→ 8 warp×2 blk = 16 warp（33.3%）'},
+    {name:'每 warp 的 MMA 密度', v16:4, v8:8, unit:'片段', max:10, color:C.b,
+     note:'一 warp 一次 ldmatrix 覆盖的乘加翻倍 —— 指令被摊薄'},
+    {name:'寄存器 / 线程', v16:62, v8:110, unit:'个', max:128, color:C.e,
+     note:'110 regs 仍然 2 blk 装得下（65536/(110×256)=2.3）'},
+    {name:'每 warp 的 ldmatrix', v16:4, v8:8, unit:'条/步', max:10, color:C.c,
+     note:'绝对条数变多，但摊到每个乘加上少了'}
+  ];
+
+  const grow = ease(Math.min(1, p*2.2));
+  const X0 = 300, BW = 620, RH = 88;
+  rows.forEach((r,i)=>{
+    const y = 130 + i*RH;
+    text(r.name, 70, y+16, 15, C.fg, 'left', '600');
+    // 两条 bar
+    const y1 = y+36, y2 = y+62;
+    const w16 = BW*(r.v16/r.max)*grow, w8 = BW*(r.v8/r.max)*grow;
+    box(X0, y1, BW, 20, 'rgba(255,255,255,.04)', null, 4);
+    box(X0, y2, BW, 20, 'rgba(255,255,255,.04)', null, 4);
+    box(X0, y1, Math.max(2,w16), 20, 'rgba(78,168,255,.55)', null, 4);
+    box(X0, y2, Math.max(2,w8), 20, r.color==='#4ea8ff'?'rgba(78,168,255,.55)':r.color+'88', null, 4);
+    text('16 warp', X0-12, y1+10, 12, C.a, 'right');
+    text('8 warp', X0-12, y2+10, 12, C.b, 'right');
+    text(r.v16 + ' ' + r.unit, X0 + w16 + 10, y1+10, 12.5, C.dim);
+    text(r.v8 + ' ' + r.unit, X0 + w8 + 10, y2+10, 12.5, C.fg);
+    if(p > 0.55) text(r.note, 70, y+78, 12.5, C.dim);
+  });
+
+  const a3 = Math.max(0, (p-.7)/.3);
+  ctx.globalAlpha = Math.min(1, a3*1.8);
+  box(70, 500, 1060, 104, 'rgba(94,224,160,.08)', 'rgba(94,224,160,.4)', 12);
+  text('关键不是「占用率高就好」：8 warp 只有 33% 占用率，却给出了 26.16 TFLOP/s。', 96, 530, 15.5, C.fg, 'left','600');
+  text('原因是每 warp 手里的 8 个累加片段让 MMA 连成串 —— 一条 ldmatrix 喂 8 次乘加，', 96, 556, 14.5, C.dim);
+  text('而共享内存 → 寄存器的搬运量没有跟着翻倍。带宽和延迟都没被踩到，卡住的只有指令。', 96, 582, 14.5, C.dim);
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- 幕 3：真凶 —— 流水线尾拍不等 ---------- */
+function s3(p){
+  text('校验失败的真正原因：三级流水的「最后一拍」没等最后一组', 60, 46, 20, C.fg, 'left', '600');
+  text('同一个 kernel，连跑三次，maxdiff 分别是 0.15 / 0.00 / 0.63 —— 这是竞态，不是精度', 60, 74, 14, C.d);
+
+  const N = 4;               // 展示 4 个 panel
+  const SX = 90, SY = 150, SW = 200, SH = 62, GAP = 40;
+  const stages = [0,1,2];
+
+  // ring 三格
+  stages.forEach((s,i)=>{
+    const x = SX + i*(SW+GAP);
+    box(x, SY, SW, SH, s===0?'rgba(255,125,125,.10)':(s===1?'rgba(255,125,125,.06)':'rgba(255,255,255,.03)'),
+        s===0?'rgba(255,125,125,.6)':C.line, 10);
+    text('stage ' + s, x+14, SY+20, 13, s===0?C.d:'#cbd6ea');
+    text(s===0?'共享内存这一格':'', x+14, SY+42, 12, C.dim);
+  });
+
+  // 时间轴：四个 panel 的到来顺序
+  const px = 90, py = 260;
+  text('panel 排队（cp.async 提交组）', px, py-14, 13, C.dim);
+  for(let i=0;i<N;i++){
+    const x = px + i*170;
+    const prog = Math.min(1, Math.max(0, p*1.8 - i*0.12));
+    box(x, py, 150, 46, prog>0.5?'rgba(94,224,160,.14)':'rgba(255,255,255,.04)', C.line, 8);
+    text('panel ' + i, x+12, py+23, 13, C.fg);
+    // 进度条
+    box(x+12, py+34, 126, 6, 'rgba(255,255,255,.08)', null, 3);
+    box(x+12, py+34, 126*prog, 6, prog>=1?C.c:C.b, null, 3);
+  }
+
+  // 尾部特写
+  const ty = 360;
+  const aTail = Math.max(0, (p-0.45)/0.2);
+  if(aTail>0){
+    ctx.globalAlpha = Math.min(1, aTail);
+    box(70, ty, 1060, 190, 'rgba(255,125,125,.06)', 'rgba(255,125,125,.35)', 14);
+    text('尾拍：还剩最后一块 panel 没到，wait_prior(1) 说「留 1 组不着急」', 96, ty+30, 15.5, C.fg, 'left','600');
+    // 三格：最后读的那格还是空的
+    const gx = 96, gy = ty+58;
+    for(let i=0;i<3;i++){
+      box(gx+i*150, gy, 130, 54, i===0?'rgba(255,125,125,.18)':'rgba(255,255,255,.04)', i===0?'rgba(255,125,125,.7)':C.line, 8);
+      text(i===0?'半张 A 面板':'空的', gx+i*150+14, gy+28, 13, i===0?C.d:'#8ea0c2');
+    }
+    text('lazy 修法：等到 kb + STAGES - 1 >= nk 时，把 wait_prior 改成 0（一组都不留）', 560, gy+28, 14, C.c, 'left','600');
+    text('原代码：__pipeline_wait_prior(STAGES - 2);', 96, ty+146, 14, C.dim);
+    text('改后：__pipeline_wait_prior((kb + STAGES - 1 < nk) ? (STAGES - 2) : 0);', 96, ty+172, 14, C.c);
+    ctx.globalAlpha = 1;
+  } else {
+    ctx.globalAlpha = .5;
+    text('往下看：同一份代码，为什么结果每次都不一样', 96, ty+60, 15, C.dim);
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ---------- 幕 4：实测 ---------- */
+const DATA = [
+  {n:'4×4 s3',    v:5.67, c:'#4ea8ff', tf:'24.26'},
+  {n:'4×4 s2',    v:10.68, c:'#8ea0c2', tf:'12.87'},
+  {n:'4×4 s4',    v:6.09, c:'#4ea8ff', tf:'22.57'},
+  {n:'8×2',       v:5.66, c:'#4ea8ff', tf:'24.28'},
+  {n:'2×8',       v:5.73, c:'#4ea8ff', tf:'23.98'},
+  {n:'4×2 ★',     v:5.25, c:'#f7c948', tf:'26.16'},
+  {n:'2×4',       v:5.63, c:'#4ea8ff', tf:'24.40'},
+  {n:'128×256',   v:6.75, c:'#8ea0c2', tf:'20.37'},
+  {n:'k32 s2',    v:8.06, c:'#8ea0c2', tf:'17.06'}
+];
+function s4(p){
+  text('第 19 章实测：5.25 ms（26.16 TFLOP/s）', 60, 46, 20, C.fg, 'left', '600');
+  text('全部通过 double 校验 maxdiff/ref = 0.00000；N = 4096，half 输入 fp32 累加', 60, 74, 14, C.dim);
+
+  const base = 560, H0 = 400, X0 = 120, BW = 78, GAP = 30;
+  const maxV = 11.5;
+  // 参考线
+  const yOf = v => base - H0*(v/maxV);
+  ctx.setLineDash([6,6]); ctx.strokeStyle = 'rgba(247,201,72,.45)'; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(X0-34, yOf(6.51)); ctx.lineTo(X0 + DATA.length*(BW+GAP), yOf(6.51)); ctx.stroke();
+  ctx.strokeStyle = 'rgba(94,224,160,.4)';
+  ctx.beginPath(); ctx.moveTo(X0-34, yOf(4.4)); ctx.lineTo(X0 + DATA.length*(BW+GAP), yOf(4.4)); ctx.stroke();
+  ctx.setLineDash([]);
+  text('ch18 6.51 ms', X0-42, yOf(6.51)-12, 12, C.b, 'right');
+  text('张量核地板 4.4 ms', X0-42, yOf(4.4)+14, 12, C.c, 'right');
+
+  const grad = ease(Math.min(1, p*2.4));
+  DATA.forEach((d,i)=>{
+    const x = X0 + i*(BW+GAP), h = H0*(d.v/maxV)*grad, y = base - h;
+    const isBest = d.c === '#f7c948';
+    box(x, y, BW, h, isBest?'rgba(247,201,72,.85)':'rgba(78,168,255,.5)', isBest?'#f7c948':'rgba(78,168,255,.8)', 6);
+    text(d.v.toFixed(2), x+BW/2, y-14, 13.5, isBest?C.b:C.fg, 'center', isBest?'600':'');
+    text(d.tf, x+BW/2, y-32, 11.5, C.dim, 'center');
+    // 竖排标签（竖向书写，列距 108px 不打架）
+    ctx.save(); ctx.translate(x+BW/2, base+10);
+    text(d.n, 0, 0, 11.5, isBest?C.b:'#a9b8d4', 'center');
+    ctx.restore();
+  });
+
+  // 轴
+  ctx.strokeStyle = C.line; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(X0-34, base); ctx.lineTo(X0 + DATA.length*(BW+GAP), base); ctx.stroke();
+  text('ms', X0-44, yOf(maxV)+8, 12, C.dim, 'right');
+}
+
+/* ---------- 场景表 ---------- */
+const scenes = [
+  {t:'1 · 两种切法', draw:s1, cap:'<b>128×128 的 tile 切成 16 个 warp（4×4，每块 32×32）还是 8 个 warp（4×2，每块 32×64）。</b> Shared Memory 里那张图不变，变的只是「谁负责哪一块」以及每个 warp 手里同时握着的累加片段数：4 个 → 8 个。片段翻倍，寄存器就从 62 涨到 110。'},
+  {t:'2 · 四个指标', draw:s2, cap:'<b>占用率掉了一半，速度却快了。</b> 16 warp 有 32 个驻留 warp（66.7%），8 warp 只剩 16 个（33.3%）；但每 warp 一条 ldmatrix 能喂 8 次 MMA。真正被按住的是<b>指令</b>而不是带宽，所以少一点占用率换指令密度，划得来。'},
+  {t:'3 · 竞态真凶', draw:s3, cap:'<b>第 19 章校验失败的元凶是流水线尾拍。</b> 三级流水每拍都留最新一组 cp.async 在路上；到了最后一块 panel，代码仍然「留 1 组不着急」，于是计算读 Shared Memory 时那张面板还在飞 —— 同一配置连跑三次得到 0.15 / 0.00 / 0.63。修法：尾拍把 wait_prior 降到 0。'},
+  {t:'4 · 实测总账', draw:s4, cap:'<b>修完竞态重跑：4×2、8 warp、k16、三级流水 = 5.25 ms / 26.16 TFLOP/s。</b> 比第 18 章的 6.51 快 1.24×，比朴素版 159.56 ms 快 30.4×；离张量核地板 4.4 ms 只差 0.85 ms。s2 掉到 10.68 是因为少一级缓冲就把「算」和「搬」焊在一起了。'}
+];
+
+/* ---------- 交互 ---------- */
+const tabs = document.getElementById('tabs'), cap = document.getElementById('cap');
+scenes.forEach((s,i)=>{
+  const b = document.createElement('button');
+  b.className = 'tab' + (i===0?' on':''); b.textContent = s.t;
+  b.onclick = ()=> go(i, false);
+  tabs.appendChild(b);
+});
+function go(n, freeze){
+  scene = (n + scenes.length) % scenes.length;
+  t0 = performance.now()/1000;
+  if(freeze){ playing = false; frozen = 30; }
+  [...tabs.children].forEach((b,i)=> b.classList.toggle('on', i===scene));
+  cap.innerHTML = scenes[scene].cap;
+  document.getElementById('play').textContent = playing ? '暂停' : '播放';
+}
+document.getElementById('prev').onclick = ()=> go(scene-1, false);
+document.getElementById('next').onclick = ()=> go(scene+1, false);
+document.getElementById('play').onclick = ()=>{
+  playing = !playing;
+  if(playing) t0 = performance.now()/1000;
+  document.getElementById('play').textContent = playing ? '暂停' : '播放';
+};
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space'){ e.preventDefault(); document.getElementById('play').click(); }
+  if(e.code==='ArrowRight') go(scene+1,false);
+  if(e.code==='ArrowLeft') go(scene-1,false);
+});
+
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  // 背景网格
+  ctx.strokeStyle = 'rgba(255,255,255,.03)'; ctx.lineWidth = 1;
+  for(let x=0;x<W;x+=60){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for(let y=0;y<H;y+=60){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+
+  const t = playing ? (performance.now()/1000 - t0) : frozen;
+  const p = Math.min(1, (t % 14) / 11);       // 每幕 14s 一轮，前 11s 长动画
+  scenes[scene].draw(p, t);
+  requestAnimationFrame(loop);
+}
+go(0, false);
+loop();
+window.__go = go;
+window.__freeze = ()=>{ playing = false; frozen = 30; };
+</script>
+</body>
+</html>
