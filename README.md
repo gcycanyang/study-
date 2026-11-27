@@ -1,9 +1,49 @@
-# CPU 缓存与内存访问实验笔记
+# 从缓存到张量核：CPU / GPU 性能实验笔记
 
-用代码亲手把"缓存到底怎么影响速度"测出来的一组小实验。每个程序都很短，跑一遍几秒钟，
-但每一个都能用数字说清一件事：**同一份数据，换个访问顺序，可以差 10 倍。**
+用代码亲手把"硬件到底怎么影响速度"测出来的一组实验，一共 **23 章**（CPU 9 章 + GPU 14 章）。
+每个程序都很短，跑一遍几秒钟，但每一个都能用数字说清一件事：**同一份计算，换个访问顺序 / 换个指令 / 换个形状，可以差 30 倍。**
 
-主要结论一句话：**内存不按 4 字节卖，它按"一条 64 字节"卖；你的访问方式决定这一条被用掉几成、被用几次。**
+三条主线结论：
+
+1. **CPU 段**：内存不按 4 字节卖，它按"一条 64 字节"卖；你的访问方式决定这一条被用掉几成、被用几次。
+2. **GPU 段**：带宽决定"最少要多久"，指令决定"你多快撞墙"，占用率只是延迟隐藏的预算。
+3. **收口**：N=4096 的矩阵乘法从 **159.56 ms 打到 5.25 ms（30.4×）**，等于 cuBLAS 的 88%、MMA 地板的 71%。
+
+---
+
+## 目录
+
+| 段 | 章 | 一句话 |
+|---|---|---|
+| CPU | 1. 步长与 Cache Line（`cache_stride.cpp`） | 64 B 一条，步长决定用掉几成 |
+| CPU | 2. 按行扫 vs 按列扫（`matrix_scan.cpp`） | 同一份数据，21 倍 |
+| CPU | 3. 转置（`transpose_block.cpp`） | 分块 9.57× |
+| CPU | 4. 块边长扫描（`transpose_sweep.cpp`） | 16/32 最好，128 反而慢 |
+| CPU | 5. 冲突 miss（`cache_conflict.cpp`） | 缓存够大也会互相踢 |
+| CPU | 6. 真实延迟（`latency_chase.cpp`） | L1 1.34 ns → 内存 105 ns |
+| CPU | 7. 矩阵乘法三种循环顺序（`matmul_block.cpp`） | i-k-j 11 倍 |
+| CPU | 8. 规模化扫描（`matmul_sweep.cpp`） | 分块的收益边界 |
+| CPU | 9. 多核：延迟、带宽、一致性 | 私有瓶颈能加速，共享瓶颈只排队 |
+| GPU | 10. 体检与带宽（`gpu_info.cu` / `gpu_bandwidth.cu`） | 读 248 GB/s（理论 97%） |
+| GPU | 11. 合并访存（`gpu_coalesce.cu`） | 步长翻倍，带宽减半 |
+| GPU | 12. 延迟与占用率（`gpu_latency.cu` / `gpu_occupancy.cu`） | 2,181 扇区在飞 → 137 warp |
+| GPU | 13. 分块 · 寄存器 · 四堵墙（`gpu_matmul*.cu`） | 159.56 → 26.18 ms |
+| GPU | 14. bank 冲突（`gpu_bank.cu` / `gpu_transpose_smem.cu`） | gcd(stride,32) |
+| GPU | 15. 双缓冲（`gpu_matmul_db.cu`） | 19.04 ms |
+| GPU | 16. Tensor Core（`gpu_matmul_wmma.cu`） | 一条 HMMA 4096 乘加 |
+| GPU | 17. 预取 + 16 warp（`gpu_matmul_wmma_db.cu`） | 10.13 ms |
+| GPU | 18. cp.async（`gpu_matmul_wmma_async.cu`） | 6.51 ms |
+| GPU | 19. 形状扫描（`gpu_matmul_shape.cu`） | 4×2 / 8 warp → 5.25 ms，并挖出尾拍竞态 |
+| GPU | 20. 总账（`GPU总账动画.html`） | 八级台阶 + 四墙余量 + 判据图 |
+| GPU | 21. 消融（`gpu_matmul_ablate.cu`） | MMA 地板 4.50，耦合税 0.84 |
+| GPU | 22. KSTEP（`gpu_matmul_kstep.cu`） | 拍数减半只值 2–3% |
+| GPU | 23. 对账（`gpu_matmul_cublas.cu`） | 88% cuBLAS、71% 地板 |
+
+另有三份总文档与十五份动画：
+
+- `知识总览.md`：一页速查（四堵墙 + 公式 + 判据）、分章细讲、逐行代码讲解（`cache_stride.cpp` / `gpu_matmul_db.cu`）、八个坑、10 道自测
+- `复习卡.md`：CPU 段四层账单 + 终测题
+- 动画（`*.html`，双击即开）：硬件性能九幕 / GPU 结构七幕 / 矩阵乘法六幕 / 四堵墙五幕+沙盘 / 指令摊薄 / bank 冲突 / 双缓冲 / TensorCore / 张量核流水 / cp.async / 形状扫描 / GPU 总账（含滑杆）/ 消融实验 / KSTEP / cuBLAS 对账
 
 ---
 

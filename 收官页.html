@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>从缓存到张量核 · 学习地图与收官</title>
+<style>
+  :root{--bg:#0b1020;--panel:#131a2e;--line:#22304d;--fg:#e8eefc;--dim:#8ea0c2;
+        --a:#4ea8ff;--b:#f7c948;--c:#5ee0a0;--d:#ff7d7d;--e:#b98bff;}
+  *{box-sizing:border-box}
+  body{margin:0;color:var(--fg);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+       background:radial-gradient(1200px 760px at 12% -10%,#18233f 0%,var(--bg) 62%);}
+  .wrap{max-width:1240px;margin:0 auto;padding:26px 22px 40px}
+  h1{font-size:26px;margin:0 0 8px;letter-spacing:.5px}
+  .lead{color:var(--dim);font-size:14px;line-height:1.85;margin:0 0 6px}
+  .lead b{color:var(--fg)}
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:22px 0 8px}
+  .kpi{border:1px solid var(--line);border-radius:14px;background:var(--panel);padding:14px 16px}
+  .kpi span.t{display:block;font-size:12px;color:var(--dim);margin-bottom:6px}
+  .kpi span.v{display:block;font-size:22px;font-weight:700}
+  .kpi span.s{display:block;font-size:11.5px;color:var(--dim);margin-top:4px}
+  section{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:18px 20px;margin-top:20px}
+  section h2{font-size:16px;margin:0 0 10px;color:var(--fg)}
+  section p{color:var(--dim);font-size:13px;line-height:1.8;margin:6px 0}
+  canvas{display:block;width:100%;height:auto;margin-top:6px}
+  .map{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:6px}
+  .col{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#0f1729}
+  .col h3{font-size:13.5px;margin:0 0 8px}
+  .row{display:flex;gap:8px;font-size:12.5px;color:var(--dim);padding:3px 0}
+  .row i{font-style:normal;color:var(--dim);min-width:22px}
+  .row b{color:var(--fg);font-weight:500;min-width:118px}
+  .row span{color:var(--dim)}
+  table{border-collapse:collapse;width:100%;font-size:13px;margin-top:6px}
+  th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left}
+  th{color:var(--dim);font-weight:500;font-size:12px}
+  td b{color:var(--b)}
+  .files{columns:2;column-gap:26px;font-size:12.5px;color:var(--dim);line-height:1.95}
+  .hint{color:var(--dim);font-size:12px;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>从缓存到张量核 · 学习地图与收官</h1>
+  <p class="lead">23 章、15 份动画、一台 i5-13500HX + RTX 4060 Laptop。全部数字都是本机实测，趋势可迁移，绝对值换机器会变。</p>
+  <p class="lead">主线只有一句：<b>先算清楚"理论上要多久"，再逐个把挡路的墙拆掉；每拆一次都要问"现在卡的是哪堵墙"。</b></p>
+
+  <div class="kpis">
+    <div class="kpi"><span class="t">矩阵乘法 N=4096</span><span class="v" style="color:var(--b)">30.4×</span><span class="s">159.56 → 5.25 ms</span></div>
+    <div class="kpi"><span class="t">对 cuBLAS</span><span class="v" style="color:var(--a)">88%</span><span class="s">5.25–6.35 vs 5.57 ms</span></div>
+    <div class="kpi"><span class="t">对 MMA 地板</span><span class="v" style="color:var(--c)">71%</span><span class="s">地板 4.50 ms（30.6 TFLOP/s）</span></div>
+    <div class="kpi"><span class="t">正确性</span><span class="v" style="color:var(--c)">0.00000</span><span class="s">全部 double 校验通过</span></div>
+  </div>
+
+  <section>
+    <h2>1 · 学习地图</h2>
+    <div class="map">
+      <div class="col">
+        <h3 style="color:var(--a)">CPU 段（第 1–9 章）：把缓存拆成 64 字节的账</h3>
+        <div class="row"><i>1</i><b>步长</b><span>0.36 → 12.13 ns，一条 line 用掉几成</span></div>
+        <div class="row"><i>2</i><b>行扫 / 列扫</b><span>4.05 vs 85.44 ms（21.1×）</span></div>
+        <div class="row"><i>3</i><b>转置</b><span>135.21 → 14.13 ms（9.57×）</span></div>
+        <div class="row"><i>4</i><b>块边长</b><span>16/32 最好（19.74），128 掉到 59.11</span></div>
+        <div class="row"><i>5</i><b>冲突 miss</b><span>容量够也会互相踢（0.18 vs 0.50 ns）</span></div>
+        <div class="row"><i>6</i><b>真实延迟</b><span>L1 1.34 → 内存 105.47 ns</span></div>
+        <div class="row"><i>7</i><b>循环顺序</b><span>3053 → 276 → 89 ms（i-k-j + 行指针）</span></div>
+        <div class="row"><i>8</i><b>规模化</b><span>分块收益有边界：BS×N×4 ≤ L2</span></div>
+        <div class="row"><i>9</i><b>多核</b><span>私有瓶颈能加速，共享瓶颈只排队</span></div>
+      </div>
+      <div class="col">
+        <h3 style="color:var(--b)">GPU 段（第 10–23 章）：四堵墙，一堵一堵拆</h3>
+        <div class="row"><i>10</i><b>带宽 / 体检</b><span>读 248 GB/s（理论 97%）</span></div>
+        <div class="row"><i>11</i><b>合并访存</b><span>步长 1→32：248.5 → 30.6 GB/s</span></div>
+        <div class="row"><i>12</i><b>延迟 / 占用率</b><span>显存 281 ns；2,181 扇区 → 137 warp</span></div>
+        <div class="row"><i>13</i><b>分块 / 寄存器</b><span>159.56 → 26.18 ms（四堵墙第一次点名）</span></div>
+        <div class="row"><i>14</i><b>bank 冲突</b><span>冲突倍数 = gcd(stride, 32)</span></div>
+        <div class="row"><i>15</i><b>双缓冲</span></b><span>19.04 ms（预取治"等显存"）</span></div>
+        <div class="row"><i>16</i><b>张量核</b><span>17.20 ms，一条 HMMA 4096 乘加</span></div>
+        <div class="row"><i>17</i><b>+16 warp</b><span>10.13 ms（治"等共享内存"）</span></div>
+        <div class="row"><i>18</i><b>cp.async</b><span>6.51 ms（搬数据不过寄存器）</span></div>
+        <div class="row"><i>19</i><b>形状扫描</b><span>5.25 ms；顺手挖出尾拍竞态</span></div>
+        <div class="row"><i>20</i><b>总账</b><span>四墙余量 + 判据图 + 寄存器天平</span></div>
+        <div class="row"><i>21</i><b>消融</b><span>MMA 地板 4.50；耦合税 0.84</span></div>
+        <div class="row"><i>22</i><b>KSTEP</b><span>拍数减半只值 2–3%</span></div>
+        <div class="row"><i>23</i><b>对账</b><span>88% cuBLAS，71% 地板</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2 · 一条台阶：每一刀只解掉一堵墙</h2>
+    <p>纵轴是 log 时间（否则 159 和 5 没法同框）。绿色虚线是纯 MMA 实测地板 4.50 ms。</p>
+    <canvas id="cv" width="1160" height="420"></canvas>
+    <p class="hint">读法：先看"这一刀省了多少"，再看"它解的是哪堵墙"—— 顺序不允许反，否则就是在猜。</p>
+  </section>
+
+  <section>
+    <h2>3 · 四堵墙与判据（背这四行）</h2>
+    <table>
+      <tr><th style="width:22%">墙</th><th style="width:26%">在 5.25 ms 时刻</th><th>判据 / 公式</th></tr>
+      <tr><td>带宽</td><td>有效 410 GB/s（L2→SM）</td><td><span style="color:var(--dim)">字节 × 重复次数 ÷ 带宽；DRAM 只有 248.5 GB/s，够用全靠 L2 命中</span></td></tr>
+      <tr><td>算力</td><td><b>4.50 ms（地板）</b></td><td><span style="color:var(--dim)">2N³ ÷ 峰值；实测 30.6 TFLOP/s ≈ 估算 31</span></td></tr>
+      <tr><td>指令</td><td>26.16 TFLOP/s 时贴边</td><td><span style="color:var(--dim)">一条 ldmatrix 喂几次 MMA；&lt;1 就上张量核 / 寄存器块</span></td></tr>
+      <tr><td>延迟</td><td>只要 16 warp，靠流水兜</td><td><span style="color:var(--dim)">在飞扇区 ÷ 16 = 需要几个 warp；不够就用 cp.async 把"等"变"后台搬"</span></td></tr>
+    </table>
+    <p>顺序：<b>先确认带宽打平 → 再看每条指令干几个乘加 → 再看 ldmatrix 占比 → 最后才看占用率（它只是延迟隐藏的预算）。</b></p>
+    <p>寄存器天花板：<b>blocks/SM = 65536 ÷ (regs × threads)</b>；110×256 → 2 块，62×512 → 2 块，168×256 → 1 块。</p>
+  </section>
+
+  <section>
+    <h2>4 · 三个"我以为"和数据的纠正</h2>
+    <p>① 以为 swizzle 能救 0.85 ms —— 实测 PAD 已经把冲突治了（值 1.0 ms），swizzle 只省 1 KB smem，仍是 2 blk/SM，<b>收益 0</b>。</p>
+    <p>② 以为同步太多 —— 拍数 256 → 128 → 64，时间只动 2–3%；耦合税是按"搬了多少字节"摊的，不是按"拍"摊。</p>
+    <p>③ 以为已经到顶 —— cuBLAS 在 8192 上摸到 27.63 TFLOP/s（峰值的 89%），牌面上还有 15%，但那 15% 要靠 256×128 级分块 + 地址异或才拿得到。</p>
+  </section>
+
+  <section>
+    <h2>5 · 文件与动画索引</h2>
+    <p style="color:var(--fg)">源码（`add_executable` 每章一个 target）</p>
+    <div class="files">
+      cache_stride.cpp · matrix_scan.cpp · transpose_block.cpp · transpose_sweep.cpp<br>
+      cache_conflict.cpp · latency_chase.cpp · matmul_block.cpp · matmul_sweep.cpp<br>
+      gpu_info.cu · gpu_bandwidth.cu · gpu_coalesce.cu · gpu_latency.cu<br>
+      gpu_occupancy.cu · gpu_matmul.cu · gpu_matmul_unroll.cu · gpu_matmul_reg.cu<br>
+      gpu_matmul_reg8.cu · gpu_bank.cu · gpu_transpose_smem.cu · gpu_matmul_db.cu<br>
+      gpu_matmul_wmma.cu · gpu_matmul_wmma_db.cu · gpu_matmul_wmma_async.cu<br>
+      gpu_matmul_shape.cu · gpu_matmul_ablate.cu · gpu_matmul_kstep.cu · gpu_matmul_cublas.cu
+    </div>
+    <p style="margin-top:12px;color:var(--fg)">动画（双击即开）</p>
+    <div class="files">
+      硬件性能全知识点动画 · GPU结构动画 · GPU矩阵乘法动画 · 四堵墙动画<br>
+      指令摊薄动画 · bank冲突动画 · 双缓冲动画 · TensorCore动画<br>
+      张量核流水动画 · cp.async动画 · 形状扫描动画 · GPU总账动画<br>
+      消融实验动画 · KSTEP动画 · cuBLAS对账动画
+    </div>
+    <p style="margin-top:12px;color:var(--fg)">文档</p>
+    <div class="files">
+      README.md（23 章全文 + 判据表） · 知识总览.md（速查 + 逐行讲解 + 自测） · 复习卡.md（CPU 段）
+    </div>
+  </section>
+
+  <p class="hint">下一步（如果还要往前走）：把 256×128 分块 + swizzle 那套实现一遍，目标 6.35 → 5.2 以下；再试 sparse tensor core（2:4）与 8192 尺寸。不做也行 —— 这一段的账已经结清：30.4×、88% cuBLAS、0.00000 校验。</p>
+</div>
+
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1160,H=420;
+const C={a:'#4ea8ff',b:'#f7c948',c:'#5ee0a0',dim:'#8ea0c2',fg:'#e8eefc',line:'#22304d'};
+const STEPS=[
+  {v:159.56,t:'朴素',w:'—',c:'#8ea0c2'},
+  {v:131.28,t:'分块32',w:'带宽',c:'#8ea0c2'},
+  {v:26.18,t:'reg8',w:'指令',c:'#4ea8ff'},
+  {v:19.04,t:'双缓冲',w:'延迟',c:'#4ea8ff'},
+  {v:17.20,t:'张量核',w:'指令',c:'#b98bff'},
+  {v:10.13,t:'预取+16w',w:'给养',c:'#b98bff'},
+  {v:6.51,t:'cp.async',w:'指令+延迟',c:'#5ee0a0'},
+  {v:5.25,t:'4×2 8w',w:'指令',c:'#f7c948'}
+];
+function font(s,w){ctx.font=(w?w+' ':'')+s+'px "Noto Sans SC","PingFang SC",system-ui,sans-serif';}
+function text(s,x,y,size,color,align,weight){
+  font(size,weight||'');ctx.fillStyle=color||C.fg;ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,fill,stroke,r){
+  ctx.beginPath();ctx.roundRect(x,y,w,h,r===undefined?8:r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+const lg=v=>Math.log(v);
+let t0=performance.now()/1000;
+function draw(){
+  const t=(performance.now()/1000-t0)%9;
+  const p=Math.min(1.15, t/3.5);
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.03)';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=58){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=58){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+
+  const X0=95, base=330, top=60, gap=8;
+  const lo=lg(159.56), hi=lg(4.4);
+  const yOf=v=> top + (base-top)*((lo-lg(v))/(lo-hi));
+  const n=STEPS.length, BW=(W-160-n*gap)/n;
+
+  // 地板
+  ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(94,224,160,.45)';ctx.lineWidth=1.3;
+  ctx.beginPath();ctx.moveTo(X0-40,yOf(4.5));ctx.lineTo(W-60,yOf(4.5));ctx.stroke();
+  ctx.setLineDash([]);
+  text('MMA 地板 4.50 ms', W-70, yOf(4.5)-14, 11, C.c, 'right');
+
+  STEPS.forEach((s,i)=>{
+    const x=X0+i*(BW+gap), k=Math.min(1,Math.max(0,p*8-i));
+    const hFull=base-yOf(s.v), h=hFull*Math.min(1,k);
+    // 影子（始终显示整体形状）
+    box(x,base-hFull,BW,hFull,'rgba(255,255,255,.05)',null,5);
+    if(h>1) box(x,base-h,BW,h,s.c+'cc',s.c,5);
+    if(k>0.6){
+      text(s.v.toFixed(2), x+BW/2, base-hFull-14, 11.5, s.v<10?C.b:(s.c===C.dim?'#c9d6ef':s.c),'center','600');
+    }
+    text(s.t, x+BW/2, base+18, 11, C.fg,'center');
+    text('解 '+s.w, x+BW/2, base+34, 10, C.dim,'center');
+  });
+
+  // 连线
+  ctx.strokeStyle='rgba(232,238,252,.3)';ctx.lineWidth=1.4;
+  ctx.beginPath();
+  STEPS.forEach((s,i)=>{
+    const x=X0+i*(BW+gap)+BW/2, y=yOf(s.v);
+    i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+  });
+  ctx.stroke();
+
+  // 右侧大字
+  text('30.4×', W-70, 90, 34, C.b, 'right', '700');
+  text('159.56 → 5.25 ms', W-70, 128, 12.5, C.dim, 'right');
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+</body>
+</html>
