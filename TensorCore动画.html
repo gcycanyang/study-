@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Tensor Core 动画 · 算力墙松了，带宽墙就顶上来</title>
+<style>
+  :root{ --bg:#080c10; --panel:#0f151b; --line:#1d2833; --t1:#e6edf3; --t2:#8b9aa7; --cy:#35d6e6; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--t1);
+        font-family:-apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  .wrap{ max-width:1080px; margin:0 auto; padding:18px 20px 40px; }
+  .hdr{ display:flex; align-items:baseline; gap:12px; margin-bottom:10px; }
+  .hdr h1{ font-size:17px; margin:0; font-weight:600; }
+  .hdr span{ font-size:12px; color:var(--t2); }
+  .tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+  .tabs button{ background:var(--panel); color:var(--t2); border:1px solid var(--line);
+        border-radius:7px; padding:5px 11px; font-size:12px; cursor:pointer; }
+  .tabs button.on{ color:#04141a; background:var(--cy); border-color:var(--cy); font-weight:600; }
+  .stage{ position:relative; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#0a1015; }
+  canvas{ display:block; width:100%; height:auto; }
+  .bar{ display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar button{ width:34px; height:26px; border-radius:6px; background:var(--panel);
+        color:var(--t2); border:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .bar .prog{ flex:1; height:5px; background:#16202a; border-radius:3px; overflow:hidden; }
+  .bar .prog i{ display:block; height:100%; background:var(--cy); width:0; }
+  .bar em{ font-style:normal; font-size:12px; color:var(--t2); }
+  .ctrl{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:12px 16px; display:none; }
+  .ctrl .row{ display:flex; align-items:center; gap:12px; margin:8px 0; }
+  .ctrl .row label{ width:210px; font-size:13px; color:var(--t2); }
+  .ctrl .row input[type=range]{ flex:1; accent-color:var(--cy); }
+  .ctrl .row b{ width:120px; text-align:right; font-size:13px; color:var(--cy); font-variant-numeric:tabular-nums; }
+  .ctrl .row select{ background:#0b1116; color:var(--t1); border:1px solid var(--line);
+        border-radius:6px; padding:5px 8px; font-size:12.5px; }
+  .notes{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:14px 18px; font-size:13.5px; line-height:1.85; color:var(--t2); }
+  .notes h3{ margin:0 0 6px; font-size:13px; color:var(--cy); font-weight:600; }
+  .notes p{ margin:0; }
+  .hint{ margin-top:8px; font-size:11.5px; color:#5d6b77; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><h1>Tensor Core：把「一条指令一个乘加」换成「一条指令 4096 个乘加」</h1><span>算力地板 17.6 → 4.4 ms，可带宽地板还站在 17.3 ms 那儿</span></div>
+
+  <div class="tabs">
+    <button id="b0" class="on">1. 现在：一条指令一个乘加</button>
+    <button id="b1">2. 一条 HMMA = 4096</button>
+    <button id="b2">3. 谁顶上来</button>
+    <button id="b3">4. 沙盘：拖分块和精度</button>
+  </div>
+
+  <div class="stage"><canvas id="cv"></canvas></div>
+
+  <div class="bar">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="prog"><i id="prog"></i></div>
+    <em id="cnt">1 / 4</em>
+  </div>
+
+  <div class="ctrl" id="ctrl">
+    <div class="row">
+      <label>分块边长 TILE</label>
+      <input id="sT" type="range" min="128" max="512" step="64" value="128">
+      <b id="vT">128</b>
+    </div>
+    <div class="row">
+      <label>存进显存的精度</label>
+      <select id="sP">
+        <option value="4">fp32（4 字节）</option>
+        <option value="2">fp16（2 字节）</option>
+      </select>
+    </div>
+    <div class="hint">每加大一档 TILE，A、B 各被重复搬的次数就少一半，带宽时间跟着减半；但块变大，共享内存和寄存器也跟着涨。</div>
+  </div>
+
+  <div class="notes">
+    <h3 id="nt">加载中…</h3>
+    <p id="np"></p>
+  </div>
+  <div class="hint">空格 = 下一幕　◀ ▶ 切幕　第 4 幕可拖滑杆</div>
+</div>
+
+<script>
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var W_ = 1000, H = 540;
+function fit(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = W_ * dpr; cv.height = H * dpr;
+  cv.style.aspectRatio = W_ + '/' + H;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+var T1='#e6edf3', T2='#8b9aa7', T3='#5d6b77', CY='#35d6e6', RD='#ff6b6b',
+    GR='#48d597', BL='#4a9eff', YL='#e8c46a', LINE='#1d2833';
+function txt(s,x,y,o){
+  o = o||{};
+  ctx.font = (o.weight||'400') + ' ' + (o.size||13) + 'px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = o.color||T1; ctx.textAlign = o.align||'left'; ctx.textBaseline = o.base||'middle';
+  ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,o){
+  o = o||{}; var r = o.r===undefined?4:o.r;
+  if (w <= 0 || h <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+  if(o.fill){ ctx.fillStyle = o.fill; ctx.fill(); }
+  if(o.stroke){ ctx.strokeStyle = o.stroke; ctx.lineWidth = o.lw||1; ctx.stroke(); }
+}
+function line(x1,y1,x2,y2,c,w,dash){
+  ctx.beginPath(); ctx.setLineDash(dash||[]); ctx.strokeStyle=c; ctx.lineWidth=w||1;
+  ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); ctx.setLineDash([]);
+}
+var clamp = function(v,a,b){ return Math.min(b, Math.max(a, v)); };
+
+/* 场景 1：一条 FFMA 只算一个乘加 */
+function s1(p){
+  txt('① 现在：一条 IMAD/FFMA 指令，只算一个乘加', 60, 58, {size:20, weight:'600'});
+  txt('下面这张 8×8 是 C 里的一小块；每个小格是一次「a*b+c」', 60, 90, {size:12.5, color:T2});
+
+  var g = 8, cell = 26, x0 = 90, y0 = 130;
+  var k = Math.floor(p * 8.4 * 64);
+  for (var i = 0; i < g; i++){
+    for (var j = 0; j < g; j++){
+      var idx = i*g + j;
+      var on = idx <= k;
+      box(x0 + j*cell, y0 + i*cell, cell-3, cell-3,
+          {fill: on ? 'rgba(53,214,230,.22)' : 'rgba(255,255,255,.03)',
+           stroke: on ? CY : LINE, r:3});
+    }
+  }
+  txt('8×8 = 64 次乘加', x0, y0 + g*cell + 18, {size:11, color:T2});
+
+  /* 32 条 lane */
+  var lx = 400, ly = 150;
+  txt('一个 warp = 32 条 lane，同一拍各算 1 个乘加', lx, ly - 26, {size:12, color:T2});
+  for (var l = 0; l < 32; l++){
+    var act = (Math.floor(p * 8.4 * 64) % 32) === l;
+    box(lx + (l%16)*30, ly + Math.floor(l/16)*34, 26, 24,
+        {fill: act ? 'rgba(53,214,230,.3)' : 'rgba(255,255,255,.04)', stroke: act ? CY : LINE, r:3});
+  }
+  txt('→ 整卡一拍 24 SM × 64 = 1536 个乘加', lx, ly + 84, {size:12, color:T2});
+
+  if (p > 0.55){
+    txt('4096³ 要 6.87×10¹⁰ 次乘加', 400, 300, {size:14, color:T1});
+    txt('整卡 24 × 64 × 2.535 GHz = 3.89×10¹² 次/秒', 400, 328, {size:12.5, color:T2});
+    txt('→ 6.87e10 ÷ 3.89e12 = 17.6 ms（这就是算力地板）', 400, 356, {size:13.5, color:YL});
+  }
+  if (p > 0.8){
+    txt('想快，只有两条路：少搬点（缓存/分块），或者一条指令干更多活（Tensor Core）', 60, 480, {size:12.5, color:T2});
+  }
+}
+
+/* 场景 2：一条 HMMA 16x16x16 */
+function s2(p){
+  txt('② Tensor Core：一条 HMMA，一口气算 16×16×16 = 4096 个乘加', 60, 58, {size:20, weight:'600'});
+  txt('不是让 lane 算得更快，而是让「一条指令」代表一整块矩阵乘法', 60, 90, {size:12.5, color:T2});
+
+  var k = clamp(p * 1.4, 0, 1);
+  /* A 面板 16x16 */
+  var px = 220, py = 140, cs = 7.2;
+  var alpha = 0.05 + 0.25 * k;
+  for (var i = 0; i < 16; i++)
+    for (var j = 0; j < 16; j++)
+      box(px + j*cs, py + i*cs, cs-1.4, cs-1.4, {fill:'rgba(53,214,230,'+alpha+')', stroke:'#1f3d47', r:1});
+  txt('A 分块 16 行 × 16 列（列 = k）', px, py - 14, {size:11, color:T2});
+
+  /* B */
+  var bx = 500, by = 140;
+  for (var i2 = 0; i2 < 16; i2++)
+    for (var j2 = 0; j2 < 16; j2++)
+      box(bx + j2*cs, by + i2*cs, cs-1.4, cs-1.4, {fill:'rgba(72,213,151,'+alpha+')', stroke:'#1e3f33', r:1});
+  txt('B 分块 16 × 16（行 = k）', bx, by - 14, {size:11, color:T2});
+
+  txt('×', (px + 16*cs + bx)/2 - 4, py + 16*cs/2, {size:22, color:T2});
+
+  /* C 结果 */
+  var cx = 760, cy = 150;
+  for (var i3 = 0; i3 < 4; i3++)
+    for (var j3 = 0; j3 < 4; j3++)
+      box(cx + j3*30, cy + i3*30, 27, 27,
+          {fill:'rgba(232,196,106,'+(0.06 + 0.28*k)+')', stroke:'#4a3f26', r:3});
+  txt('C 一块 16×16', cx, cy - 14, {size:11, color:T2});
+  txt('每个 C 元素 = 16 次乘加相加', cx, cy + 4*30 + 20, {size:10.5, color:T2});
+  txt('一共 16×16×16 = 4096 次', cx, cy + 4*30 + 40, {size:11.5, color:YL});
+
+  if (p > 0.6){
+    txt('一句话：16×16×16 的 k 深度走完，一次 HMMA 指令就产出一整块 16×16 的 C', 60, 300, {size:13, color:T1});
+    txt('指令条数：6.87e10 / 4096 = 1.68×10⁷ 条（FFMA 要 2.15×10⁹ 条，少 128 倍）', 60, 330, {size:13, color:CY});
+    txt('算力：Ada 的 FP16 Tensor 大约是 FP32 的 4 倍 → 地板 17.6 / 4 ≈ 4.4 ms', 60, 360, {size:13, color:YL});
+    txt('（真实峰值随型号不同，4 倍是这一代的量级；具体数字以实测为准）', 60, 386, {size:11, color:T3});
+  }
+  if (p > 0.85){
+    txt('代价：A、B 要先变成 fp16 才进得了 Tensor Core；累加器仍是 fp32，所以精度损失有限', 60, 470, {size:12, color:T2});
+  }
+}
+
+/* 场景 3：算力 vs 带宽 谁顶上来 */
+function s3(p){
+  txt('③ 算力地板塌了 4 倍，带宽地板一动不动', 60, 58, {size:20, weight:'600'});
+  txt('同样 4096³：A、B 各 67 MB，128 的分块意味着每块数据要重新搬 32 次', 60, 90, {size:12.5, color:T2});
+
+  var items = [
+    {n:'算力（FFMA）', v:17.6, c:RD, l:'17.6 ms'},
+    {n:'算力（Tensor）', v:4.4, c:GR, l:'4.4 ms'},
+    {n:'带宽 fp32 128', v:17.3, c:YL, l:'17.3 ms'},
+    {n:'带宽 fp16 128', v:8.7, c:CY, l:'8.7 ms'},
+    {n:'带宽 fp16 256', v:4.3, c:BL, l:'4.3 ms'}
+  ];
+  var base = 430, scale = 13, bwd = 120, gp = 42;
+  var x0 = (W_ - (items.length*bwd + (items.length-1)*gp)) / 2;
+  for (var i = 0; i < items.length; i++){
+    var k1 = clamp(p*(items.length + 0.5) - i, 0, 1);
+    if (k1 <= 0) continue;
+    var h = items[i].v * scale;
+    var x = x0 + i*(bwd+gp);
+    box(x, base - h*k1, bwd, h*k1, {fill:'rgba(255,255,255,.05)', stroke:items[i].c, lw:1.6, r:6});
+    txt(items[i].l, x + bwd/2, base - h + 18, {size:12.5, color:items[i].c, align:'center', weight:'600'});
+    txt(items[i].n, x + bwd/2, base + 20, {size:11, color:T2, align:'center'});
+  }
+  txt('← 算力', 60, 200, {size:12, color:GR});
+  txt('← 搬运', 60, 240, {size:12, color:YL});
+
+  if (p > 0.75){
+    txt('只换 Tensor Core、别的不动：算力 4.4 ms，可搬 4.29 GB 要 17.3 ms —— 结果还是被带宽按住，白忙', 60, 480, {size:12.5, color:RD});
+    txt('要真快，得同时把「搬多少次」降下来：分块加到 256、数据换成 fp16，搬运才落到 4.3 ms', 60, 508, {size:12.5, color:CY});
+  }
+}
+
+/* 场景 4：沙盘 */
+function s4(p){
+  txt('④ 沙盘：分块、精度、带宽 三者怎么互相牵制', 60, 58, {size:20, weight:'600'});
+  txt('N=4096，带宽按实测 248 GB/s；搬运次数 = N / TILE', 60, 90, {size:12.5, color:T2});
+
+  var TILE = +document.getElementById('sT').value;
+  var B = +document.getElementById('sP').value;
+  var N = 4096;
+  var traffic = 2 * (N / TILE) * N * N * B / 1e9;
+  var bwT = traffic / 248 * 1000;
+  var compT = B === 2 ? 4.4 : 17.6;
+
+  var base = 430, scale = 15;   /* 0..24 ms 可见 */
+  var bs = [
+    {n:'算力 ' + (B===2?'Tensor':'FFMA'), v:compT, c:GR, l:compT.toFixed(1) + ' ms'},
+    {n:'带宽 TILE=' + TILE, v:bwT, c:YL, l:bwT.toFixed(1) + ' ms'}
+  ];
+  var bwd = 170, gp = 90, x0 = 190;
+  for (var i = 0; i < bs.length; i++){
+    var h = Math.min(bs[i].v, 26) * scale;
+    var x = x0 + i*(bwd+gp);
+    box(x, base - h, bwd, h, {fill:'rgba(255,255,255,.05)', stroke:bs[i].c, lw:1.6, r:6});
+    txt(bs[i].l, x + bwd/2, base - h - 18, {size:13, color:bs[i].c, align:'center', weight:'600'});
+    txt(bs[i].n, x + bwd/2, base + 22, {size:11.5, color:T2, align:'center'});
+  }
+  line(170, base, 830, base, LINE, 1);
+
+  txt('搬运总量 ' + traffic.toFixed(2) + ' GB（A+B，各被重复搬 ' + (N/TILE) + ' 次）', 60, 130, {size:12.5, color:YL});
+
+  var who = bwT > compT ? '带宽在限制' : '算力在限制';
+  var col = bwT > compT ? YL : GR;
+  txt('现在限制你的是：' + who + '（' + Math.max(bwT, compT).toFixed(1) + ' ms 左右）', 60, 470, {size:14, color:col, weight:'600'});
+  txt('拖 TILE 到 512：搬运 4 次 → 带宽只剩 1.1 ms，这时算力才重新变成主要瓶颈', 60, 500, {size:11.5, color:T2});
+}
+
+/* ============ 主循环 ============ */
+var scenes = [
+  { dur: 6, nt: '一条指令，一个乘加', np: '现在这条路：每个 lane 一拍算一个乘加。整卡一拍 1536 个乘加，4096³ 需要 6.87×10¹⁰ 次，除下来 17.6 ms —— 这就是算力地板。它和指令数、和 SM 数、和主频直接挂钩，跟带宽和延迟都没关系。' },
+  { dur: 7, nt: '一条 HMMA，4096 个乘加', np: 'Tensor Core 不加速单个乘加，它把整块 16×16×16 的乘加交出一条指令完成：A 一块 16×16、B 一块 16×16，k 方向走 16 深，直接产出一整块 16×16 的 C。指令条数因此少 128 倍，算力地板大约掉到 FP32 的 1/4。' },
+  { dur: 7, nt: '算力塌了，带宽没塌', np: '同一份数据要搬的字节数完全没变：128 分块下 A、B 各被重新搬 32 次，共 4.29 GB，按 248 GB/s 就是 17.3 ms。所以只上 Tensor Core 会毫无收益 —— 松了一根绳子，另一根立刻绷紧。要真快，必须同时把重复搬运降下来。' },
+  { dur: 8, nt: '沙盘：谁在限制你', np: '拖分块和精度：搬运总量随 TILE 变大而线性下降（次数 = N/TILE），精度从 fp32 换 fp16 再降一半。当带宽柱低于算力柱，说明瓶颈换人 —— 这也是我们这一章要实测的东西：wmma 128/256、float/half 三种组合。' }
+];
+
+var idx = 0, t0 = 0, playing = true, lastT = 0;
+var tabs = [document.getElementById('b0'), document.getElementById('b1'),
+            document.getElementById('b2'), document.getElementById('b3')];
+var ctrl = document.getElementById('ctrl');
+var nt = document.getElementById('nt'), npEl = document.getElementById('np');
+var progI = document.querySelector('.prog i');
+var cnt = document.getElementById('cnt');
+
+function go(i, stop){
+  idx = ((i % scenes.length) + scenes.length) % scenes.length;
+  t0 = performance.now(); lastT = 0;
+  if (stop){ playing = false; }
+  for (var q = 0; q < tabs.length; q++){
+    tabs[q].className = q === idx ? 'on' : '';
+  }
+  ctrl.style.display = idx === 3 ? 'block' : 'none';
+  nt.textContent = scenes[idx].nt;
+  npEl.textContent = scenes[idx].np;
+  cnt.textContent = (idx+1) + ' / ' + scenes.length;
+  draw(0);
+}
+
+function draw(t){
+  ctx.clearRect(0, 0, W_, H);
+  if (idx === 0) s1(t);
+  else if (idx === 1) s2(t);
+  else if (idx === 2) s3(t);
+  else s4(t);
+}
+
+function loop(now){
+  if (!t0) t0 = now;
+  var p = ((now - t0) / 1000) / scenes[idx].dur;
+  if (p > 1 && playing){ p = 1; }
+  if (p >= 1 && !playing) p = 1;
+  // 定格动画：p 到 1 后停住
+  p = p > 1 ? 1 : p;
+  draw(p);
+  progI.style.width = (p*100) + '%';
+  requestAnimationFrame(loop);
+}
+
+document.getElementById('prev').onclick = function(){ go(idx-1); };
+document.getElementById('next').onclick = function(){ go(idx+1); };
+document.getElementById('play').onclick = function(){
+  playing = !playing;
+  this.textContent = playing ? '❚❚' : '▶';
+};
+document.getElementById('sT').oninput = function(){
+  document.getElementById('vT').textContent = this.value;
+  draw(1);
+};
+document.getElementById('sP').onchange = function(){ draw(1); };
+
+window.addEventListener('keydown', function(e){
+  if (e.key === ' '){ e.preventDefault(); go(idx+1); }
+  if (e.key === 'ArrowRight') go(idx+1);
+  if (e.key === 'ArrowLeft') go(idx-1);
+});
+
+go(0);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
