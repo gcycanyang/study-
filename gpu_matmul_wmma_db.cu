@@ -122,8 +122,9 @@ __device__ __forceinline__ void mm_body_db(const InT* __restrict__ A, const InT*
 }
 
 template<class InT, int TM_, int TN_, int WM, int WN, int KSTEP, bool DB>
-__global__ void mm_k(const InT* __restrict__ A, const InT* __restrict__ B,
-                     float* __restrict__ C, int N){
+__global__ void __launch_bounds__(WM * WN * 32)
+mm_k(const InT* __restrict__ A, const InT* __restrict__ B,
+     float* __restrict__ C, int N){
     mm_body_db<InT, TM_, TN_, WM, WN, KSTEP, DB>(A, B, C, N);
 }
 
