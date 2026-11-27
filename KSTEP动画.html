@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第22章 KSTEP 与同步次数 · 动画</title>
+<style>
+  :root{--bg:#0b1020;--panel:#131a2e;--line:#22304d;--fg:#e8eefc;--dim:#8ea0c2;
+        --a:#4ea8ff;--b:#f7c948;--c:#5ee0a0;--d:#ff7d7d;--e:#b98bff;}
+  *{box-sizing:border-box}
+  body{margin:0;color:var(--fg);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+       background:radial-gradient(1200px 700px at 15% 0%,#16203a 0%,var(--bg) 60%);}
+  .wrap{max-width:1240px;margin:0 auto;padding:20px 20px 32px}
+  header h1{font-size:20px;margin:0 0 4px}
+  header p{margin:0;color:var(--dim);font-size:13px;line-height:1.6}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 12px;position:sticky;top:0;z-index:5;
+        background:linear-gradient(180deg,rgba(11,16,32,.96),rgba(11,16,32,.75));padding:8px 0}
+  .tab{border:1px solid var(--line);background:#111827;color:var(--dim);padding:7px 14px;border-radius:999px;
+       font-size:13px;cursor:pointer;transition:.2s}
+  .tab.on{border-color:var(--a);color:#fff;background:#15325c;box-shadow:0 0 0 3px rgba(78,168,255,.15)}
+  .stage{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  canvas{display:block;width:100%;height:auto}
+  .cap{padding:12px 16px 16px;font-size:13.5px;line-height:1.75;color:var(--dim);min-height:76px;border-top:1px solid var(--line)}
+  .cap b{color:var(--fg)}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--dim)}
+  button.mini{background:#111827;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:6px 12px;cursor:pointer;font-size:13px}
+  .hint{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>第 22 章 · 想让「拍」变少：KSTEP 16 → 32 → 64</h1>
+    <p>k16 是 256 拍、512 次 __syncthreads；k32 减半，k64 再减半。数据说：只便宜 3%，却把 smem 翻倍，反而常常掉进 1 blk/SM。</p>
+  </header>
+  <div class="tabs" id="tabs"></div>
+  <div class="stage">
+    <canvas id="cv" width="1200" height="640"></canvas>
+    <div class="cap" id="cap"></div>
+  </div>
+  <div class="ctrl">
+    <button class="mini" id="play">暂停</button>
+    <button class="mini" id="prev">上一幕</button>
+    <button class="mini" id="next">下一幕</button>
+    <span class="hint">空格暂停 · ←→ 切幕</span>
+  </div>
+</div>
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1200,H=640;
+const C={a:'#4ea8ff',b:'#f7c948',c:'#5ee0a0',d:'#ff7d7d',e:'#b98bff',dim:'#8ea0c2',fg:'#e8eefc',line:'#22304d'};
+let scene=0,playing=true,t0=performance.now()/1000,frozen=0;
+
+function font(s,w){ctx.font=(w?w+' ':'')+s+'px "Noto Sans SC","PingFang SC",system-ui,sans-serif';}
+function text(s,x,y,size,color,align,weight){
+  font(size,weight||'');ctx.fillStyle=color||C.fg;ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,fill,stroke,r){
+  ctx.beginPath();ctx.roundRect(x,y,w,h,r===undefined?10:r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+function arrow(x1,y1,x2,y2,color,width){
+  ctx.strokeStyle=color;ctx.lineWidth=width||2;
+  ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();
+  const ang=Math.atan2(y2-y1,x2-x1),s=7;
+  ctx.beginPath();ctx.moveTo(x2,y2);
+  ctx.lineTo(x2-s*Math.cos(ang-0.4),y2-s*Math.sin(ang-0.4));
+  ctx.lineTo(x2-s*Math.cos(ang+0.4),y2-s*Math.sin(ang+0.4));
+  ctx.closePath();ctx.fillStyle=color;ctx.fill();
+}
+const ease=p=>p<0.5?2*p*p:1-Math.pow(-2*p+2,2)/2;
+
+/* 幕1：一拍多深 */
+function s1(p){
+  text('「一拍」= 一次 wait + 两次 __syncthreads + 一批 MMA', 60,46,20,C.fg,'left','600');
+  text('KSTEP 决定一拍吃多少 k：k16 吃 16 个，k32 吃 32 个。总 k 是 4096，所以拍数 = 4096 ÷ KSTEP。',60,74,14,C.dim);
+
+  const rows=[
+    {n:'k16 s3', beats:256, per:16, c:C.a},
+    {n:'k32 s2', beats:128, per:32, c:C.b},
+    {n:'k64 s2', beats:64,  per:64, c:C.e}
+  ];
+  const X0=150, WMAX=900, top=140;
+  rows.forEach((r,i)=>{
+    const y=top+i*120;
+    text(r.n, 70, y+18, 14, C.fg,'left','600');
+    text('KSTEP '+r.per, 70, y+42, 11.5, C.dim);
+    // 每格代表 2 拍：格数越多 = 拍越多
+    const n=r.beats/2, cellW=WMAX/n;
+    const prog=Math.min(1,Math.max(0,p*2.4-i*0.15));
+    for(let b=0;b<n;b++){
+      if(b>=n*prog) continue;
+      const x=X0+b*cellW;
+      box(x, y, Math.max(2,cellW-2), 34, b%2?'rgba(255,255,255,.10)':'rgba(255,255,255,.17)', null, 3);
+    }
+    text('每格 = 2 拍', X0, y+52, 11, C.dim);
+    text(r.beats+' 拍 · '+(2*r.beats)+' 次 sync', X0+WMAX+16, y+17, 12.5, r.c,'left','600');
+  });
+
+  // 对比小结
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    box(150, 520, 900, 66, 'rgba(78,168,255,.08)','rgba(78,168,255,.35)',12);
+    text('拍数：256 → 128 → 64（各减半）；sync：512 → 256 → 128。', 176, 552, 14, C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* 幕2：实测柱状 */
+const DATA=[
+  {n:'k16 s3',   v:5.63, c:'#4ea8ff', blk:'2 blk · 25 KB', beats:'256 拍'},
+  {n:'k16 s4',   v:5.29, c:'#5ee0a0', blk:'2 blk · 34 KB', beats:'256 拍'},
+  {n:'k32 s2',   v:5.46, c:'#f7c948', blk:'2 blk · 34 KB', beats:'128 拍'},
+  {n:'k32 s3',   v:6.49, c:'#ff7d7d', blk:'1 blk · 51 KB', beats:'128 拍'},
+  {n:'k64 s2',   v:7.52, c:'#ff7d7d', blk:'1 blk · 68 KB', beats:'64 拍'},
+  {n:'k32 16warp',v:8.04,c:'#8ea0c2', blk:'1 blk · 34 KB', beats:'128 拍'}
+];
+function s2(p){
+  text('实测：拍数减半只省 3%，smem 翻倍却常常掉一个 block', 60,46,20,C.fg,'left','600');
+  text('同一次进程里跑完（GPU 温度一致，可比）；N=4096，double 校验 k32 s2/s3 都是 0.00000',60,74,14,C.dim);
+  const base=498,maxV=9.0,X0=150,BW=110,GAP=45;
+  const yOf=v=>base-300*(v/maxV);
+  const t=Math.min(1,p*2.2);
+  DATA.forEach((d,i)=>{
+    const x=X0+i*(BW+GAP), k=Math.min(1,Math.max(0,t*6-i));
+    const h=(base-yOf(d.v))*Math.min(1,k*1.1+0.02);
+    box(x,base-h,BW,h,d.c+'cc',d.c,7);
+    if(k>0.05) text(d.v.toFixed(2), x+BW/2, base-h-14, 12.5, C.fg,'center','600');
+    text(d.n, x+BW/2, base+16, 11.5, C.fg,'center');
+    text(d.beats, x+BW/2, base+34, 10.5, C.dim,'center');
+    text(d.blk, x+BW/2, base+50, 10.5, d.blk.startsWith('1')?C.d:C.c,'center');
+  });
+  // 地板线
+  ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(94,224,160,.5)';ctx.lineWidth=1.3;
+  ctx.beginPath();ctx.moveTo(X0-40,yOf(4.5));ctx.lineTo(X0+DATA.length*(BW+GAP),yOf(4.5));ctx.stroke();
+  ctx.setLineDash([]);
+  text('MMA 地板 4.5', X0+DATA.length*(BW+GAP)+6, yOf(4.5)-14, 11.5, C.c,'left');
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    box(110,566,1010,58,'rgba(247,201,72,.10)','rgba(247,201,72,.4)',12);
+    text('k32 s2（6.23/5.46 两次）≈ k16 s3（6.34/5.63）：同步少一半，时间只差 2–3%；而 k32 s3 吃 51 KB 掉进 1 blk，直接 +15%。',136,595,13.5,C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* 幕3：为什么省不下来 */
+function s3(p){
+  text('为什么少 256 次 sync 却几乎没省？', 60,46,20,C.fg,'left','600');
+  text('把总时间拆成「算」和「等」，看 sync 本身占多少',60,74,14,C.dim);
+
+  // 左：占比条
+  const X=110,Y=150,LW=520,LH=56;
+  const segs=[['MMA 纯算',4.50,C.c],['ldmatrix',0.14,C.b],['cp.async 指令',0.20,C.a],['耦合税',0.84,C.d]];
+  let x=X; const tot=5.63;
+  const a=Math.min(1,p*2.4);
+  text('k16 s3（5.63 ms）', X, Y-20, 13.5, C.fg,'left','600');
+  segs.forEach((s,i)=>{
+    const w=LW*(s[1]/6.0)*Math.min(1,Math.max(0,a*4-i));
+    box(x,Y,w,LH,s[2]+'cc',s[2],6); x+=w;
+  });
+  // 右：sync 的成本估计
+  const RX=700;
+  text('sync 的直接成本', RX, Y-20, 13.5, C.fg,'left','600');
+  text('512 次 × 2 个 block × 1024 个 block', RX, Y+26, 12.5, C.dim);
+  text('= 一次 __syncthreads 落 ~ 几十个周期', RX, Y+52, 12.5, C.dim);
+  text('折算到整卡 ≈ 0.1 ms 量级', RX, Y+78, 13.5, C.b, 'left','600');
+  box(RX-10, Y-36, 470, 150, 'rgba(255,255,255,.03)', C.line, 12);
+  // 结论
+  if(p>0.5){
+    ctx.globalAlpha=Math.min(1,(p-0.5)/0.3);
+    text('拍变少 ≠ 等变少：每一拍里 「等最后一笔 cp.async 落地」的时长随 KSTEP 一起变长，', RX, Y+150, 12.5, C.dim);
+    text('搬的字节数一个没少，等的时间也就一分没少。能省的只有 sync 的那 0.1 ms。', RX, Y+176, 12.5, C.dim);
+    ctx.globalAlpha=1;
+  }
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    box(110,430,1010,120,'rgba(185,139,255,.08)','rgba(185,139,255,.4)',12);
+    text('一句话：耦合税是按「搬了多少字节」线性摊的，不是按「拍」摊的。', 136, 462, 15, C.fg,'left','600');
+    text('所以只要吞吐还在 L2→SM 这条线上，减少拍数就治不了它 —— 这和前面试流水深度是同一个结论。', 136, 492, 13.5, C.dim);
+    text('真要往下走，得减少「搬的字节」本身：更大的 block tile（提高复用），或把 A、B 常驻在更大一级缓存里。', 136, 520, 13.5, C.dim);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* 幕4：收口 */
+function s4(p){
+  text('这一条线到头了：三次尝试，三次都撞在同一堵墙上', 60,46,20,C.fg,'left','600');
+  const items=[
+    ['加深流水（s4/s5/s6）','5.30 / 5.77 / 7.28','级数换 smem，6 级掉 1 blk','#8ea0c2'],
+    ['PAD → swizzle','6.68 → 5.68','PAD 已经把冲突治了，swizzle 省不下 blk','#8ea0c2'],
+    ['KSTEP 16 → 32 → 64','5.46 / 6.49 / 7.52','拍数减半只值 3%，smem 翻倍先塌','#ff7d7d'],
+    ['剩下能动的','block tile 变大 / 提高复用','唯一还能压「搬的字节」的旋钮','#f7c948']
+  ];
+  const t=Math.min(1,p*2.2);
+  items.forEach((it,i)=>{
+    const y=120+i*112, k=Math.min(1,Math.max(0,t*4-i));
+    ctx.globalAlpha=0.2+0.8*k;
+    box(70,y,1060,96,'rgba(255,255,255,.035)',C.line,12);
+    text(it[0], 96, y+32, 15, C.fg,'left','600');
+    text(it[1], 96, y+66, 15, it[3],'left','600');
+    text(it[2], 520, y+50, 13, '#b9c6de');
+    ctx.globalAlpha=1;
+  });
+  if(p>0.65){
+    ctx.globalAlpha=Math.min(1,(p-0.65)/0.3);
+    box(70,566,1060,58,'rgba(247,201,72,.10)','rgba(247,201,72,.4)',12);
+    text('现在的成绩：5.29–5.63 ms（最好 5.25），MMA 地板 4.50 → 还差 0.8 ms。剩下的活是「提高复用」，不是「调流水」。',96,595,13.5,C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+const scenes=[
+  {t:'1 · 一拍多深', draw:s1, cap:'<b>一拍 = 一次 wait + 两次 __syncthreads + 一批 MMA。</b> KSTEP 决定一拍吃多少 k：k16 就 256 拍（512 次 sync），k32 减半到 128 拍，k64 再减半。想省同步先得把这个数降下来 —— 但降它有个代价：每一级的共享内存也跟着翻倍。'},
+  {t:'2 · 实测', draw:s2, cap:'<b>k32 s2（5.46）≈ k16 s3（5.63），只差 2–3%；k16 s4 反而最好（5.29）。</b> 而 k32 s3 吃 51 KB 掉进 1 blk/SM，直接 6.49；k64 s2 吃 68 KB，7.52。16 warp 版本在 k32 下只剩 1 blk，8.04 —— 同一个旋钮，越拧越亏。'},
+  {t:'3 · 为什么省不下', draw:s3, cap:'<b>拍变少 ≠ 等变少。</b> 每一拍里「等最后一笔 cp.async 落地」的时长随 KSTEP 一起变长，搬的字节数一个没少；真正能省的只有 __syncthreads 本身，量级约 0.1 ms。耦合税是按「搬了多少字节」线性摊的，不是按「拍」摊的。'},
+  {t:'4 · 收口', draw:s4, cap:'<b>三条路都撞在同一堵墙：L2→SM 的吞吐。</b> 加深流水、换掉 PAD、加大 KSTEP，都没有减少搬运字节。唯一还能压字节的旋钮是「更大的 block tile / 更高复用」，但那条路要牺牲 blk/SM。GPU 段到这里可以收工：5.29 已是最稳的成绩，离地板 0.8 ms。'}
+];
+
+const tabs=document.getElementById('tabs'), capEl=document.getElementById('cap');
+scenes.forEach((s,i)=>{
+  const b=document.createElement('button');
+  b.className='tab'+(i===0?' on':'');b.textContent=s.t;
+  b.onclick=()=>go(i,false);tabs.appendChild(b);
+});
+function go(n,freeze){
+  scene=(n+scenes.length)%scenes.length;t0=performance.now()/1000;
+  if(freeze){playing=false;frozen=30;}
+  [...tabs.children].forEach((b,i)=>b.classList.toggle('on',i===scene));
+  capEl.innerHTML=scenes[scene].cap;
+  document.getElementById('play').textContent=playing?'暂停':'播放';
+}
+document.getElementById('prev').onclick=()=>go(scene-1,false);
+document.getElementById('next').onclick=()=>go(scene+1,false);
+document.getElementById('play').onclick=()=>{
+  playing=!playing;if(playing)t0=performance.now()/1000;
+  document.getElementById('play').textContent=playing?'暂停':'播放';
+};
+window.addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();document.getElementById('play').click();}
+  if(e.code==='ArrowRight')go(scene+1,false);
+  if(e.code==='ArrowLeft')go(scene-1,false);
+});
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.03)';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=60){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=60){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  const t=playing?(performance.now()/1000-t0):frozen;
+  const p=Math.min(1,(t%14)/11);
+  scenes[scene].draw(p,t);
+  requestAnimationFrame(loop);
+}
+go(0,false);
+loop();
+window.__go=go;
+window.__freeze=()=>{playing=false;frozen=30;};
+</script>
+</body>
+</html>
