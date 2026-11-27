@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>GPU 矩阵乘法为什么没变快：四个天花板与三次实验</title>
+<style>
+  :root{--bg:#0d1117;--panel:#151b23;--line:#243040;--cyan:#35d6e6;--amber:#f2b544;
+        --green:#4ade80;--red:#f0705a;--txt:#d8e0ea;--dim:#8a97a8;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font-family:"Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,sans-serif}
+  .wrap{max-width:1020px;margin:0 auto;padding:18px 20px 40px}
+  .hd{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:10px}
+  .hd h1{font-size:17px;margin:0;font-weight:600;letter-spacing:.5px}
+  .hd span{font-size:12px;color:var(--dim)}
+  .nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+  .nav button{background:var(--panel);border:1px solid var(--line);color:var(--dim);
+       padding:6px 11px;border-radius:999px;font-size:12px;cursor:pointer;font-family:inherit;transition:.15s}
+  .nav button:hover{border-color:var(--cyan);color:var(--txt)}
+  .nav button.on{background:rgba(53,214,230,.14);border-color:var(--cyan);color:var(--cyan)}
+  .stage{position:relative;margin-top:6px}
+  canvas{width:100%;background:#0a0e14;border:1px solid var(--line);border-radius:12px;display:block}
+  .hdr{position:absolute;left:18px;top:14px;pointer-events:none;max-width:780px}
+  .hdr .n{font-size:12px;color:var(--amber);letter-spacing:1px}
+  .hdr .t{font-size:19px;font-weight:600;margin-top:3px;color:#fff}
+  .hdr .s{font-size:13px;color:var(--dim);margin-top:5px;line-height:1.5}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:10px}
+  .ctrl button{background:var(--panel);border:1px solid var(--line);color:var(--txt);width:34px;height:30px;
+       border-radius:8px;cursor:pointer;font-size:13px;font-family:inherit}
+  .bar{flex:1;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--cyan);width:0;transition:width .3s}
+  .cnt{font-size:12px;color:var(--dim)}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chip{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 11px;font-size:12px;color:var(--dim)}
+  .chip b{color:var(--cyan);font-weight:600}
+  .notes{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin-top:14px;padding:16px 18px}
+  .notes h3{font-size:13px;color:var(--amber);margin:0 0 10px;font-weight:600}
+  .notes li{font-size:13px;line-height:1.8;color:var(--txt);margin:0 0 10px;list-style:none;padding-left:16px;position:relative}
+  .notes li:before{content:"·";position:absolute;left:4px;color:var(--cyan)}
+  .notes li b{color:#fff}
+  .notes li code{background:#0a0e14;border:1px solid var(--line);border-radius:4px;padding:1px 5px;
+        font-size:12px;color:var(--amber);font-variant-numeric:tabular-nums}
+  .tip{font-size:12px;color:var(--dim);margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hd"><h1>GPU 矩阵乘法为什么没变快：四个天花板与三次实验</h1>
+    <span>RTX 4060 Laptop · N=4096 · int32</span></div>
+  <div class="nav" id="nav"></div>
+  <div class="stage">
+    <canvas id="cv" width="960" height="540"></canvas>
+    <div class="hdr"><div class="n" id="hn"></div><div class="t" id="ht"></div><div class="s" id="hs"></div></div>
+  </div>
+  <div class="ctrl">
+    <button id="prev">◀</button><button id="play">❚❚</button><button id="next">▶</button>
+    <div class="bar"><i id="prog"></i></div><div class="cnt" id="cnt">1 / 6</div>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="notes"><h3>这一页在讲什么</h3><ul id="notes"></ul>
+    <div class="tip">空格 = 暂停 / 继续　← → = 切幕　点上方标签直接跳</div></div>
+</div>
+
+<script>
+/* ===========================================================
+   六幕：一个线程怎么读 → 四个天花板 → 实验一（分块）→
+        实验二（展开）→ 寄存器复用 → 阶梯与目标线
+   =========================================================== */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d'), W=cv.width, H=cv.height;
+const CY='#35d6e6', AM='#f2b544', GR='#4ade80', RD='#f0705a', T1='#d8e0ea', T2='#8a97a8', BG='#0a0e14';
+
+function rr(x,y,w,h,r){r=Math.min(r,w/2,h/2);ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function box(x,y,w,h,o={}){ctx.save();ctx.globalAlpha=o.a||1;if(o.fill){ctx.fillStyle=o.fill;rr(x,y,w,h,o.r||4);ctx.fill();}
+  if(o.stroke){ctx.strokeStyle=o.stroke;ctx.lineWidth=o.lw||1;rr(x,y,w,h,o.r||4);ctx.stroke();}ctx.restore();}
+function label(t,x,y,o={}){ctx.save();ctx.globalAlpha=o.a||1;ctx.fillStyle=o.color||T2;
+  ctx.font=(o.weight||'400')+' '+(o.size||12)+'px "Noto Sans SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign=o.align||'left';ctx.textBaseline='alphabetic';ctx.fillText(t,x,y);ctx.restore();}
+function line(x1,y1,x2,y2,o={}){ctx.save();ctx.globalAlpha=o.a||1;ctx.strokeStyle=o.color||CY;ctx.lineWidth=o.w||1;
+  if(o.dash)ctx.setLineDash(o.dash);ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();ctx.restore();}
+function arrow(x1,y1,x2,y2,o={}){line(x1,y1,x2,y2,o);const a=Math.atan2(y2-y1,x2-x1);
+  ctx.save();ctx.globalAlpha=o.a||1;ctx.strokeStyle=o.color||CY;ctx.lineWidth=o.w||1.4;ctx.beginPath();
+  ctx.moveTo(x2,y2);ctx.lineTo(x2-8*Math.cos(a-.4),y2-8*Math.sin(a-.4));
+  ctx.moveTo(x2,y2);ctx.lineTo(x2-8*Math.cos(a+.4),y2-8*Math.sin(a+.4));ctx.stroke();ctx.restore();}
+
+const STEPS=[
+/* ① 一个线程怎么读 ------------------------------------------------ */
+{
+  t:'① 朴素写法：一个线程算一个输出，每步读两条',
+  s:'warp 里 32 个线程排成一行（沿 j 方向）。A 的那一个元素被 32 个线程共用（广播），B 的 32 个相邻元素一次读进来（合并）。',
+  chips:[['每个输出要读','2 × N 个 int'],['每 k 步每个 warp','2 条 load'],['A 的读','32 人共用 1 个地址']],
+  notes:[
+    '矩阵乘法 <code>C[i][j] = sum_k A[i][k]*B[k][j]</code>。一个线程负责一个输出点，就要把 A 的第 i 行、B 的第 j 列各走一遍，每步读 2 个数。',
+    'GPU 把这 32 个线程打成 <b>warp</b>（线程束，32 个一起执行）。你写 <code>j = blockIdx.x*16 + threadIdx.x</code>，warp 里的 32 个人就沿 <b>j 方向</b>排开。',
+    '这个排法带来两个好处：<b>A 的读是广播</b>（32 个人读同一个地址，硬件只取一次）；<b>B 的读是合并</b>（32 个 j 相邻，128 字节正好 4 个扇区）。',
+    '所以“每步读 2 条”是<b>指令数</b>的说法：一条 load 指令读 A，一条 load 指令读 B，然后一条 IMAD（整数乘加）。<b>这个“每步 3 条左右的指令”后面会变成一封顶的墙。</b>',
+    '注意：读取量看起来是“每个元素被读 N 次”，但**这不等于 N 次都去显存** —— 下一幕就算这笔账。'
+  ],
+  draw(t){
+    const gx=120, gy=210, cell=17, n=10;
+    /* A */
+    label('A（4096 × 4096，64 MB）', gx-6, gy-14, {size:12,color:T1});
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++){
+      const on = (r===Math.floor(n/2));
+      box(gx+c*cell, gy+r*cell, cell-1, cell-1, {fill: on?'rgba(53,214,230,.55)':'rgba(53,214,230,.10)',
+        stroke: on?CY:'#22323f', lw:1, r:1});
+    }
+    label('第 i 行（16 KB）', gx-6, gy+n*cell+16, {size:11,color:CY});
+
+    /* B */
+    const bx=gx+300;
+    label('B（4096 × 4096，64 MB）', bx-6, gy-14, {size:12,color:T1});
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++){
+      const on = (c===Math.floor(n/2));
+      box(bx+c*cell, gy+r*cell, cell-1, cell-1, {fill: on?'rgba(242,181,68,.5)':'rgba(242,181,68,.09)',
+        stroke: on?AM:'#3a3020', lw:1, r:1});
+    }
+    label('第 j 列', bx+n*cell+10, gy+n*cell+16, {size:11,color:AM});
+
+    /* 箭头 */
+    arrow(gx+n*cell+8, gy+n*cell/2, bx-10, gy+n*cell/2, {color:'#3a4c5c', w:1.2});
+    label('两个都读 4096 步', gx+n*cell+14, gy+n*cell/2-8, {size:11,color:T2});
+
+    /* 底部指令账 */
+    box(120, 430, 720, 78, {fill:'rgba(53,214,230,.06)', stroke:'rgba(53,214,230,.35)', lw:1, r:8});
+    label('每个 k 步（一个 warp 32 个线程）：', 140, 456, {size:12,color:T1});
+    label('① 1 条 load 读 A[i][k]   ← 广播，只取 1 次', 140, 478, {size:11,color:CY});
+    label('② 1 条 load 读 B[k][j]   ← 合并，32 个 int = 128 B = 4 个扇区', 140, 498, {size:11,color:AM});
+    label('③ 1 条 IMAD（乘加）+ 下标计算 + 循环控制  ≈ 5 条指令换 32 次乘加', 470, 478, {size:11,color:T2});
+  }
+},
+
+/* ② 四个天花板 ------------------------------------------------ */
+{
+  t:'② 动手前先算四个天花板，取最低的那个',
+  s:'同一个 kernel 能撞上四种墙：算力、指令发射、带宽、延迟。你的目标时间 = min(四个顶)。',
+  chips:[['算力墙','17.6 ms'],['指令墙','≈ 45 ms'],['带宽墙','2,210 ms'],['实测','160.8 ms']],
+  notes:[
+    '<b>第一堵：算力墙。</b>这张卡 24 个 SM，每个 SM 有 64 条 INT32 通道，频率 2.535 GHz：<code>24 × 64 × 2.535e9 = 3.9e12 次乘加/秒</code>。总共要 6.87e10 次乘加（N³）：<code>6.87e10 ÷ 3.9e12 = 17.6 ms</code>。<b>这是绝对地板，任何写法都跨不过去。</b>',
+    '<b>第二堵：指令发射墙。</b>每个 SM 有 4 个调度器，每拍发一条 warp 指令：<code>24 × 4 × 2.535e9 = 2.4e11 条 warp 指令/秒</code>。而整个 kernel 需要 <code>4096（k 步）× 524,288（warp 数）× 5 条 ≈ 1.07e10 条</code>，除一下 <b>≈ 45 ms</b>。',
+    '<b>第三堵：带宽墙。</b>按“每个元素都从显存搬”算：<code>2 × 4096³ × 4 B = 550 GB</code>，除以 248.5 GB/s = <b>2,210 ms</b>。这堵墙最松。',
+    '<b>第四堵：延迟墙。</b>如果每步都干等一次 L2（约 120 ns），<code>4096 × 120 ns = 0.49 ms/线程</code>，乘上波数 ≈ 220 ms。',
+    '<b>关键动作：取 min。</b>四堵墙里最低的是 45 ms（指令），所以这个 kernel 的<b>合理目标</b>就是 45 ms 附近，不是 17.6 ms、更不是 2,210 ms。**我上次预测 2.2 秒、后来预测 4 倍加速，都是因为只看了其中一堵墙。**'
+  ],
+  draw(t){
+    const base=420, x0=140, bw=120, gap=70;
+    line(x0-20, base, x0+4*(bw+gap), base, {color:'#2b4450', w:1});
+    /* 用对数高度：2,210 太高，压缩 */
+    const bars=[
+      {name:'算力墙', ms:17.6, color:GR, h:  (Math.log(17.6/10)/Math.log(2500))*300},
+      {name:'指令墙', ms:45,   color:CY, h:  (Math.log(45/10)/Math.log(2500))*300},
+      {name:'延迟墙', ms:220,  color:AM, h:  (Math.log(220/10)/Math.log(2500))*300},
+      {name:'带宽墙', ms:2210, color:RD, h:  (Math.log(2210/10)/Math.log(2500))*300},
+    ];
+    label('时间（对数刻度，单位 ms）', x0-20, base+46, {size:11,color:T2});
+    bars.forEach((b,i)=>{
+      const x=x0+i*(bw+gap);
+      box(x, base-b.h, bw, b.h, {fill:b.color+'26', stroke:b.color, lw:1.4, r:4});
+      label(b.ms+' ms', x+bw/2, base-b.h-8, {size:12,color:b.color,align:'center',weight:'600'});
+      label(b.name, x+bw/2, base+18, {size:12,color:T1,align:'center'});
+    });
+    /* 目标线 */
+    const hTarget=(Math.log(45/10)/Math.log(2500))*300;
+    line(x0-10, base-hTarget, x0+4*(bw+gap)-10, base-hTarget, {color:'#ffffff', w:1, dash:[5,5]});
+    label('目标线 = 最紧的那堵墙 ≈ 45 ms', x0+8, base-hTarget-8, {size:11,color:'#fff'});
+    label('实测 160.8 ms 在这条线之上 3.5 倍 → 还有活可干', x0, 486, {size:12,color:AM});
+  }
+},
+
+/* ③ 实验一：分块 ------------------------------------------------ */
+{
+  t:'③ 实验一：分块只快 1.2 倍，因为它治的不是这个病',
+  s:'分块把显存流量砍到 1/32，可是这个 kernel 压根没在带宽墙上 —— 所以省下来的流量没变成时间。',
+  chips:[['naive','159.6 ms'],['tiled32','131.3 ms'],['倍数','1.22×'],['若真是带宽瓶颈','应到 69 ms']],
+  notes:[
+    '<b>分块做了什么</b>：一个 block 只算 32×32 的输出小块，先把 A 的一块 32×32 和 B 的一块 32×32 搬进 <b>共享内存</b>（shared memory，每个 block 私有的小仓库，速度接近 L1，每 SM 100 KB）。这两块一共 <code>2 × 32 × 32 × 4 = 8 KB</code>，然后在 32 个线程之间重复使用 32 次。',
+    '<b>如果带宽是瓶颈</b>，流量从 550 GB 降到 550/32 ≈ 17 GB，时间应该落到 <code>17 GB ÷ 248.5 = 69 ms</code>。',
+    '<b>实测 131 ms</b>，比 69 ms 还差一倍 —— 说明这堵墙根本不是带宽。它撞的是<b>指令发射墙</b>（45 ms）和延迟。',
+    '<b>更要命的一点</b>：naive 的“3,445 GB/s”是假数字。那是我按“每个元素都从显存搬”算出来的理论流量，实际大部分被 <b>L2（32 MB，命中约 120 ns）</b>挡住了。**你算的流量不等于硬件搬的流量。**',
+    '<b>教训一：优化前先确认自己撞的是哪堵墙。</b>分块是治带宽的，你却在算力/指令墙前面，当然只拿到 1.2 倍。',
+    '<b>教训二：L2 是免费的救兵。</b>“每个元素被读 N 次”只在工作集远大于 L2 时才真花钱。4096 时 B 是 64 MB > 32 MB，所以还是有一部分真的落到显存 —— 但 A 的一行 16 KB 反复命中，省了一大半。'
+  ],
+  draw(t){
+    /* 左：分块示意图 */
+    const gx=110, gy=270, cell=14, n=8;
+    label('一个 block 只算 32×32 的输出块', gx-6, 228, {size:12,color:T1});
+    /* C tile */
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++) box(gx+c*cell, gy+r*cell, cell-1, cell-1,
+      {fill:'rgba(53,214,230,.35)', stroke:'#2b4450', lw:1, r:1});
+    label('C 的 32×32', gx+n*cell/2, gy+n*cell+16, {size:11,color:CY,align:'center'});
+
+    /* A tile + B tile */
+    const ax=gx+180, bx2=gx+300, ty=gy+10;
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++) box(ax+c*cell, ty+r*cell, cell-1, cell-1,
+      {fill:'rgba(53,214,230,.5)', stroke:CY, lw:1, r:1});
+    label('A 的 32×32', ax+n*cell/2, ty-10, {size:11,color:CY,align:'center'});
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++) box(bx2+c*cell, ty+r*cell, cell-1, cell-1,
+      {fill:'rgba(242,181,68,.45)', stroke:AM, lw:1, r:1});
+    label('B 的 32×32', bx2+n*cell/2, ty-10, {size:11,color:AM,align:'center'});
+
+    box(ax-10, ty-26, 2*n*cell+40, n*cell+42, {stroke:GR, lw:1.4, r:8, fill:'rgba(74,222,128,.05)'});
+    label('搬进共享内存：8 KB（每 SM 有 100 KB）', ax-10, ty+n*cell+30, {size:11,color:GR});
+
+    /* 右：柱状对比 */
+    const rx=660, base=430, bw=46, gap=26;
+    line(rx-20, base, rx+3*(bw+gap)+10, base, {color:'#2b4450'});
+    const bars=[
+      {n:'naive', v:159.6, c:RD},
+      {n:'tiled32', v:131.3, c:AM},
+      {n:'带宽预测', v:69, c:GR, ghost:true},
+    ];
+    bars.forEach((b,i)=>{
+      const h=b.v*1.9, x=rx+i*(bw+gap);
+      if(b.ghost){
+        box(x, base-h, bw, h, {stroke:b.c, lw:1.4, r:4});
+        ctx.save();ctx.globalAlpha=.12;ctx.fillStyle=b.c;ctx.fillRect(x,base-h,bw,h);ctx.restore();
+      }else{
+        box(x, base-h, bw, h, {fill:b.c+'2e', stroke:b.c, lw:1.4, r:4});
+      }
+      label(b.v+'', x+bw/2, base-h-8, {size:12,color:b.c,align:'center',weight:'600'});
+      label(b.n, x+bw/2, base+18, {size:11,color:T1,align:'center'});
+    });
+    label('虚线柱：如果真是带宽瓶颈该到 69 ms', rx-20, 468, {size:11,color:T2});
+  }
+},
+
+/* ④ 实验二：展开为什么没用 ------------------------------------- */
+{
+  t:'④ 实验二：手写展开 4 路，实测 1.00 倍——编译器早干了',
+  s:'nvcc 在 -O3 下对循环做 4 路展开并处理余数。我又写了一遍 #pragma unroll，等于什么也没加。',
+  chips:[['naive','160.83 ms'],['unroll4','160.65 ms'],['unroll8','159.03 ms'],['加速','1.00×']],
+  notes:[
+    '我当时的假设是“循环没展开 → 每步只有 1 对 load 在飞 → 干等 L2”。',
+    '<b>实测打脸</b>：unroll4 = 1.00×，unroll8 = 1.01×，几乎一寸没动。原因是 <b>ptxas 早就替你展开了</b>（它对 N 这种运行期上界会做“展开 + 余数循环”），我加的 <code>#pragma unroll</code> 只是重复劳动。',
+    '<b>更硬的证据</b>：就算展开真的有用，也<b>不可能</b>把 160 ms 压到 40 ms —— 因为 45 ms 是指令发射墙。**如果预测的加速比越过了天花板，那个预测就已经是错的。**',
+    '<b>怎么判断编译器到底干了什么</b>：看 SASS（`cuobjdump -sass`）数指令条数，或者看 Nsight Compute 的 “issue slot utilization”。不看这些，“我猜编译器没展开”只是一句猜测。',
+    '<b>教训三：别猜编译器，它比你勤快。</b>你要优化的是“指令数”和“数据复用”，不是“循环结构”。'
+  ],
+  draw(t){
+    /* 左：柱状 */
+    const lx=120, base=400, bw=60, gap=40;
+    line(lx-20, base, lx+3*(bw+gap), base, {color:'#2b4450'});
+    [{n:'naive',v:160.83},{n:'unroll4',v:160.65},{n:'unroll8',v:159.03}].forEach((b,i)=>{
+      const x=lx+i*(bw+gap), h=b.v*1.85;
+      box(x, base-h, bw, h, {fill:(i?'rgba(53,214,230,.18)':'rgba(240,112,90,.22)'),
+        stroke: i?CY:RD, lw:1.4, r:4});
+      label(b.v.toFixed(2), x+bw/2, base-h-8, {size:12,color:i?CY:RD,align:'center',weight:'600'});
+      label(b.n, x+bw/2, base+18, {size:12,color:T1,align:'center'});
+    });
+    line(lx-10, base-160.83*1.85, lx+3*(bw+gap)-60, base-160.83*1.85, {color:'#fff', w:1, dash:[5,5]});
+    label('三根柱一样高 → 展开是空操作', lx, base+50, {size:12,color:AM});
+
+    /* 右：编译器做了什么 */
+    const rx=560;
+    label('ptxas 自己做的事', rx, 150, {size:13,color:GR,weight:'600'});
+    const rows=[
+      ['把 k 循环 4 路展开','4 对 load 一次发出去'],
+      ['生成余数循环','处理 N 不是 4 的倍数'],
+      ['把累加器放进寄存器','acc[0..3]'],
+      ['重排地址计算','k*N 的乘法提到循环外'],
+    ];
+    rows.forEach((r,i)=>{
+      box(rx-10, 168+i*44, 360, 36, {fill:'rgba(255,255,255,.03)', stroke:'#22323f', lw:1, r:6});
+      label(r[0], rx+2, 190+i*44, {size:12,color:T1});
+      label(r[1], rx+350, 190+i*44, {size:11,color:T2,align:'right'});
+    });
+    label('所以瓶颈不在这里，在“每条指令能喂几次乘加”', rx, 372, {size:12,color:AM});
+  }
+},
+
+/* ⑤ 真正该做的：寄存器复用 ------------------------------------- */
+{
+  t:'⑤ 真正的解法：让一条 load 喂 4 次乘加（寄存器复用）',
+  s:'一个线程同时算 4 个输出列：读一次 As[k]，配 4 个 Bs 值做 4 次乘加。指令数从 5 条/乘加 降到 1.5 条/乘加。',
+  chips:[['现在','5 条指令 / 乘加'],['4 列复用','≈ 2.5 条'],['float4 读 B','≈ 1.5 条'],['天花板','45 ms']],
+  notes:[
+    '<b>现在为什么慢</b>：每做 1 次乘加，要 2 条 load + 1 条 IMAD + 下标/循环开销 ≈ 5 条指令。指令墙 45 ms 就是这么算出来的。',
+    '<b>做法一：一个线程算 4 列</b>（register blocking，寄存器分块）。读一次 <code>As[ty][k]</code>，然后和 <code>Bs[k][col..col+3]</code> 做 4 次乘加：<code>1 + 4 条 load + 4 条 IMAD + 开销 ≈ 10 条指令换 4 次乘加 = 2.5 条/乘加</code>。<b>理论上限 = 45 × 5/2.5 = 90 ms</b>，也就是 1.8 倍。',
+    '<b>做法二：把 Bs 用 float4 读</b>（一次读 4 个值 = 1 条指令）：<code>1 + 1 + 4 + 开销 ≈ 6 条指令换 4 次乘加 = 1.5 条/乘加</code>。<b>理论上限 ≈ 45 × 5/1.5 = 150 ms → 但被 45 ms 的墙挡住，落到 45~48 ms</b>，也就是 3 倍多。',
+    '<b>关键认知：加速比 = 5 ÷ 新的每乘加指令数，但永远不能低于 45 ms。</b>所以“4 倍”这个答案在我上一题的条件下其实<b>不成立</b> —— 3 倍多就是上限。',
+    '<b>再往上怎么办</b>：减指令这条路走到头（45 ms），就要减<b>乘加次数</b> —— 上 Tensor Core（每个指令算一个小矩阵，一次 64 次乘加）。这就是第 15 章以后的事：<code>wmma</code>/CUTLASS。',
+    '<b>一句总结</b>：GPU 优化的顺序永远是 —— 先找最紧的那堵墙，再减<b>指令数</b>，最后才考虑带宽；减不动了就换<b>更宽的指令</b>（向量 / 矩阵指令）。'
+  ],
+  draw(t){
+    /* 左：复用示意 */
+    const x0=110, y0=230;
+    label('一个线程，4 个输出列', x0, y0-26, {size:13,color:CY,weight:'600'});
+    box(x0-8, y0-12, 96, 34, {fill:'rgba(53,214,230,.35)', stroke:CY, lw:1.2, r:6});
+    label('As[ty][k]', x0+4, y0+10, {size:11,color:'#0a0e14',weight:'600'});
+    label('读 1 次', x0+30, y0+38, {size:10,color:CY,align:'center'});
+
+    for(let i=0;i<4;i++){
+      const bx=x0+150+i*92;
+      box(bx, y0-12, 76, 34, {fill:'rgba(242,181,68,.28)', stroke:AM, lw:1.2, r:6});
+      label('Bs[k]['+(i)+']', bx+8, y0+10, {size:11,color:AM});
+      arrow(x0+92, y0+4, bx-4, y0+4, {color:'#3a4c5c', w:1});
+      box(bx+8, y0+50, 60, 26, {fill:'rgba(74,222,128,.2)', stroke:GR, lw:1, r:4});
+      label('IMAD', bx+38, y0+68, {size:10,color:GR,align:'center'});
+      arrow(bx+38, y0+22, bx+38, y0+48, {color:'#3a4c5c', w:1});
+    }
+    label('1 条 A 的 load + 4 条 B 的 load + 4 条 IMAD = 10 条指令换 4 次乘加', x0, y0+118, {size:12,color:T1});
+
+    /* 右：指令/乘加 对比表 */
+    const rx=110, ry=400;
+    label('每完成 1 次乘加要花几条指令', rx, ry-10, {size:12,color:T2});
+    const rows=[
+      ['朴素：2 load + 1 IMAD + 开销','≈ 5.0','160 ms', RD],
+      ['4 列复用：1 + 4 + 4 + 开销','≈ 2.5','≈ 90 ms', AM],
+      ['4 列 + float4 读 B','≈ 1.5','≈ 48 ms', GR],
+      ['指令墙（不能再低）','—','45 ms', CY],
+    ];
+    rows.forEach((r,i)=>{
+      box(rx-6, ry+i*38-6, 740, 32, {fill:'rgba(255,255,255,.02)', stroke:'#22323f', lw:1, r:5});
+      label(r[0], rx+6, ry+i*38+15, {size:12,color:T1});
+      label(r[1], rx+560, ry+i*38+15, {size:12,color:r[3],align:'right',weight:'600'});
+      label(r[2], rx+700, ry+i*38+15, {size:12,color:r[3],align:'right'});
+    });
+  }
+},
+
+/* ⑥ 阶梯与目标线 ------------------------------------------------ */
+{
+  t:'⑥ 阶梯：每一步省掉的是不同东西',
+  s:'带宽 → 指令 → 更宽的指令。三次实验各撞一堵墙，这才是“为什么没变快”的完整答案。',
+  chips:[['朴素','160 ms'],['+分块','131 ms'],['+4列复用','≈ 90 ms'],['+float4','≈ 48 ms'],['cuBLAS 目标','20~30 ms']],
+  notes:[
+    '<b>阶梯一：朴素 160 ms</b> —— 撞指令发射墙（45 ms）的 3.5 倍，同时被 L2 延迟拖。',
+    '<b>阶梯二：+分块 131 ms（1.2×）</b> —— 省的是显存流量，而这堵墙最松，所以收益小。',
+    '<b>阶梯三：+4 列复用 ≈ 90 ms（1.8×）</b> —— 省的是“每条 A 的 load 只喂 1 次乘加”这个浪费。',
+    '<b>阶梯四：+float4 读共享内存 ≈ 48 ms（3.3×）</b> —— 省的是 B 的 load 条数，此时逼近 45 ms 指令墙。',
+    '<b>阶梯五：再想快只能换更宽的指令</b> —— Tensor Core 的 <code>wmma</code>/<code>mma</code> 一条指令做 4×8×4 的乘加，一次顶 128 次乘加。这才是从 45 ms 掉到十几 ms 的唯一路。',
+    '<b>参照物：cuBLAS 的 SGEMM</b> 在 4060 Laptop 上 4096² float 大约 20~30 ms 量级 —— 那就是“已经用上 Tensor Core + 极致调度”的样子。你的目标不是打赢它，是<b>做到它的 60~70%</b>，这在简历上就是硬通货。',
+    '<b>四个教训合起来</b>：① 算流量要分清“理论”和“实际”（L2 会打折）；② 动手前先算四个天花板并取最小；③ 别猜编译器，它比你勤快；④ 优化的顺序是“最紧的墙 → 减指令 → 换宽指令”，从头到尾<b>带宽是最后一件事</b>。'
+  ],
+  draw(t){
+    const x0=140, base=452, bw=88, gap=42;
+    line(x0-20, base, x0+5*(bw+gap), base, {color:'#2b4450'});
+    const bars=[
+      {n:'朴素', v:160, c:RD},
+      {n:'+分块', v:131, c:AM},
+      {n:'+4列复用', v:90, c:'#c9a227'},
+      {n:'+float4', v:48, c:GR},
+      {n:'cuBLAS', v:25, c:CY},
+    ];
+    bars.forEach((b,i)=>{
+      const h=b.v*1.55, x=x0+i*(bw+gap);
+      box(x, base-h, bw, h, {fill:b.c+'2b', stroke:b.c, lw:1.4, r:4});
+      label(b.v+' ms', x+bw/2, base-h-8, {size:11,color:b.c,align:'center',weight:'600'});
+      label(b.n, x+bw/2, base+18, {size:11,color:T1,align:'center'});
+      if(i>0){
+        const r=bars[i-1].v/b.v;
+        label('×'+r.toFixed(1), x+bw/2-((bw+gap)/2), base-bars[i-1].v*1.55+14, {size:10,color:T2,align:'center'});
+      }
+    });
+    /* 指令墙线 */
+    const hy=base-45*1.55;
+    line(x0-16, hy, x0+5*(bw+gap)-40, hy, {color:'#ffffff', w:1, dash:[5,5]});
+    label('白线 = 指令发射墙 45 ms｜前四步靠“减指令”，最后一步必须靠“更宽的指令”', x0, base+44, {size:12,color:AM});
+  }
+}
+];
+
+let cur=0, playing=true, t0=performance.now();
+const nav=document.getElementById('nav');
+STEPS.forEach((s,i)=>{
+  const b=document.createElement('button');
+  b.textContent=(i+1)+'. '+s.t.replace(/^[①-⑥]\s*/,'').split('：')[0];
+  b.onclick=()=>go(i,true); nav.appendChild(b);
+});
+function go(i,stop){
+  cur=Math.max(0,Math.min(STEPS.length-1,i));
+  if(stop) playing=false;
+  t0=performance.now();
+  [...nav.children].forEach((b,k)=>b.classList.toggle('on',k===cur));
+  document.getElementById('hn').textContent='第 '+(cur+1)+' / 6 幕';
+  document.getElementById('ht').textContent=STEPS[cur].t;
+  document.getElementById('hs').textContent=STEPS[cur].s;
+  document.getElementById('cnt').textContent=(cur+1)+' / 6';
+  document.getElementById('prog').style.width=((cur+1)/STEPS.length*100)+'%';
+  document.getElementById('chips').innerHTML=STEPS[cur].chips.map(c=>`<div class="chip"><span>${c[0]}</span> <b>${c[1]}</b></div>`).join('');
+  document.getElementById('notes').innerHTML=STEPS[cur].notes.map(n=>`<li><span>${n}</span></li>`).join('');
+}
+document.getElementById('prev').onclick=()=>go(cur-1,true);
+document.getElementById('next').onclick=()=>go(cur+1,true);
+document.getElementById('play').onclick=(e)=>{playing=!playing;e.currentTarget.textContent=playing?'❚❚':'▶';};
+document.addEventListener('keydown',e=>{
+  if(e.key===' '){e.preventDefault();document.getElementById('play').click();}
+  if(e.key==='ArrowRight')go(cur+1,true);
+  if(e.key==='ArrowLeft')go(cur-1,true);
+});
+function frame(now){
+  let t = playing ? (now-t0)/1000 : 0;
+  ctx.fillStyle=BG; ctx.fillRect(0,0,W,H);
+  ctx.save();ctx.globalAlpha=.03;ctx.strokeStyle='#fff';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  ctx.restore();
+  STEPS[cur].draw(t);
+  requestAnimationFrame(frame);
+}
+go(0,false); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+
+

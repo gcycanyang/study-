@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>四堵墙互相影响：指令 / 占用率 / 复用 / 带宽</title>
+<style>
+  :root{--bg:#0d1117;--panel:#151b23;--line:#243040;--cyan:#35d6e6;--amber:#f2b544;
+        --green:#4ade80;--red:#f0705a;--txt:#d8e0ea;--dim:#8a97a8;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font-family:"Noto Sans SC","Microsoft YaHei",system-ui,sans-serif}
+  .wrap{max-width:1020px;margin:0 auto;padding:18px 20px 40px}
+  .hd{display:flex;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:10px}
+  .hd h1{font-size:17px;margin:0;font-weight:600}
+  .hd span{font-size:12px;color:var(--dim)}
+  .nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+  .nav button{background:var(--panel);border:1px solid var(--line);color:var(--dim);padding:6px 11px;
+      border-radius:999px;font-size:12px;cursor:pointer;font-family:inherit}
+  .nav button.on{background:rgba(53,214,230,.14);border-color:var(--cyan);color:var(--cyan)}
+  .stage{position:relative}
+  canvas{width:100%;background:#0a0e14;border:1px solid var(--line);border-radius:12px;display:block}
+  .hdr{position:absolute;left:18px;top:14px;pointer-events:none;max-width:800px}
+  .hdr .n{font-size:12px;color:var(--amber);letter-spacing:1px}
+  .hdr .t{font-size:19px;font-weight:600;margin-top:3px;color:#fff}
+  .hdr .s{font-size:13px;color:var(--dim);margin-top:5px;line-height:1.5}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:10px}
+  .ctrl button{background:var(--panel);border:1px solid var(--line);color:var(--txt);width:34px;height:30px;
+      border-radius:8px;cursor:pointer;font-size:13px;font-family:inherit}
+  .bar{flex:1;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--cyan);width:0;transition:width .3s}
+  .cnt{font-size:12px;color:var(--dim)}
+  .sand{margin-top:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+  .sand .row{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+  .sand .row span{font-size:12px;color:var(--dim);width:150px}
+  .sand .row input[type=range]{flex:1;accent-color:#35d6e6}
+  .sand .row b{font-size:12px;color:var(--cyan);width:100px;text-align:right}
+  .notes{background:var(--panel);border:1px solid var(--line);border-radius:12px;margin-top:14px;padding:16px 18px}
+  .notes h3{font-size:13px;color:var(--amber);margin:0 0 10px;font-weight:600}
+  .notes li{font-size:13px;line-height:1.8;margin:0 0 9px;list-style:none;padding-left:16px;position:relative}
+  .notes li:before{content:"·";position:absolute;left:4px;color:var(--cyan)}
+  .notes li b{color:#fff}
+  .notes li code{background:#0a0e14;border:1px solid var(--line);border-radius:4px;padding:1px 5px;
+      font-size:12px;color:var(--amber);font-variant-numeric:tabular-nums}
+  .tip{font-size:12px;color:var(--dim);margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hd"><h1>四堵墙互相影响：指令 / 占用率 / 复用 / 带宽</h1>
+    <span>RTX 4060 Laptop · N=4096 · int32 · 模型是下限，实测是现实</span></div>
+  <div class="nav" id="nav"></div>
+  <div class="stage">
+    <canvas id="cv" width="960" height="540"></canvas>
+    <div class="hdr"><div class="n" id="hn"></div><div class="t" id="ht"></div><div class="s" id="hs"></div></div>
+  </div>
+  <div class="ctrl">
+    <button id="prev">◀</button><button id="play">❚❚</button><button id="next">▶</button>
+    <div class="bar"><i id="prog"></i></div><div class="cnt" id="cnt">1 / 5</div>
+  </div>
+  <div class="sand" id="sand">
+    <div class="row"><span>每乘加指令数</span><input type="range" id="s1" min="1" max="6" step="0.25" value="5"><b id="v1">5.00</b></div>
+    <div class="row"><span>占用率（%）</span><input type="range" id="s2" min="5" max="100" step="1" value="100"><b id="v2">100%</b></div>
+    <div class="row"><span>复用次数（分块）</span><input type="range" id="s3" min="0" max="7" step="1" value="0"><b id="v3">1×</b></div>
+    <div class="tip">复用次数 = 一个元素被读几次才搬一次：1× 就是朴素（550 GB），32× 是 32 分块（17 GB），128× 是 128 分块。</div>
+  </div>
+  <div class="notes"><h3>这一页在讲什么</h3><ul id="notes"></ul>
+    <div class="tip">空格 = 暂停　← → = 切幕；第 5 幕拖动滑杆看墙的切换</div></div>
+</div>
+
+<script>
+/* =========================================================
+   五幕：指令数 → 占用率 → 复用/带宽 → 三墙叠加 → 可拖的沙盘
+   ========================================================= */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d'), W=cv.width, H=cv.height;
+const CY='#35d6e6',AM='#f2b544',GR='#4ade80',RD='#f0705a',T1='#d8e0ea',T2='#8a97a8',BG='#0a0e14';
+
+function rr(x,y,w,h,r){r=Math.min(r,w/2,h/2);ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function box(x,y,w,h,o={}){ctx.save();ctx.globalAlpha=o.a||1;if(o.fill){ctx.fillStyle=o.fill;rr(x,y,w,h,o.r||4);ctx.fill();}
+  if(o.stroke){ctx.strokeStyle=o.stroke;ctx.lineWidth=o.lw||1;rr(x,y,w,h,o.r||4);ctx.stroke();}ctx.restore();}
+function label(t,x,y,o={}){ctx.save();ctx.globalAlpha=o.a||1;ctx.fillStyle=o.color||T2;
+  ctx.font=(o.weight||'400')+' '+(o.size||12)+'px "Noto Sans SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign=o.align||'left';ctx.textBaseline='alphabetic';ctx.fillText(t,x,y);ctx.restore();}
+function line(x1,y1,x2,y2,o={}){ctx.save();ctx.globalAlpha=o.a||1;ctx.strokeStyle=o.color||CY;ctx.lineWidth=o.w||1;
+  if(o.dash)ctx.setLineDash(o.dash);ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();ctx.restore();}
+
+/* ---------- 模型（近似，只用于比较“谁最紧”） ---------- */
+const INSTR_WALL_MS = 45;         /* 每乘加 5 条指令时的发射墙 */
+const BW_GBS        = 248.5;
+const BYTES_NAIVE   = 550e9;      /* 2N^3*4 */
+
+function tInstr(ipm){ return INSTR_WALL_MS * (ipm/5); }
+function bEff(occ){ return BW_GBS * Math.min(1, Math.max(0.17, occ/11.9)); }
+function tBW(reuse, occ){ return (BYTES_NAIVE/reuse/1e9)/bEff(occ)*1000; }  /* bytes -> GB -> s -> ms */
+function reuseOf(idx){ return Math.pow(2, idx); }
+
+const STEPS=[
+/* ① 指令数 -------------------------------------------------- */
+{
+  t:'① 一堵墙：每乘加要几条指令，就决定多少毫秒',
+  s:'指令墙 = 45 × (每乘加指令数 ÷ 5)。指令数减半，这堵墙就减半 —— 但永远撞不到 17.6 ms 的算力地板。',
+  notes:[
+    '指令墙的算法：<code>45 ms</code> 是“每乘加 5 条指令”时的值，所以 <code>T = 45 × ipm/5</code>。ipm 叫“每乘加指令数”（instructions per MAC，一条乘加平均要配几条指令）。',
+    '<b>ipm 5</b>（朴素：2 条 load + 1 IMAD + 下标 + 循环）→ 45 ms。',
+    '<b>ipm 2.5</b>（4 列复用）→ 22.5 ms。<b>ipm 1.25</b>（8×8 寄存器块）→ 11.25 ms。',
+    '<b>但这只是下限，不是预报。</b>实测朴素是 160.8 ms，是 45 ms 的 3.5 倍 —— 差额是“发射槽被 stall 占掉了”。墙告诉你“最好能到哪”，实测告诉你“现实在哪”。',
+    '<b>为什么不能无限降 ipm</b>：寄存器块再大，寄存器就用完了（每线程最多 255 个），而且块太大共享内存也装不下。8×8 已经是常规上限。'
+  ],
+  draw(t){
+    const x0=120, base=430, bw=110, gap=80;
+    line(x0-20, base, x0+3*(bw+gap), base, {color:'#2b4450'});
+    [['ipm 5\n朴素',5,45,RD],['ipm 2.5\n4列复用',2.5,22.5,AM],['ipm 1.25\n8×8块',1.25,11.25,GR]].forEach((b,i)=>{
+      const x=x0+i*(bw+gap), h=b[2]*5.4;
+      box(x, base-h, bw, h, {fill:b[3]+'2b', stroke:b[3], lw:1.4, r:4});
+      label(b[2]+' ms', x+bw/2, base-h-8, {size:12,color:b[3],align:'center',weight:'600'});
+      label(b[0], x+bw/2, base+22, {size:11,color:T1,align:'center'});
+    });
+    /* 算力地板 */
+    const hy=base-17.6*5.4;
+    line(x0-16, hy, x0+3*(bw+gap)-60, hy, {color:'#fff', w:1, dash:[5,5]});
+    label('算力地板 17.6 ms（任何写法都跨不过）', x0+6, hy-8, {size:11,color:'#fff'});
+    label('实测朴素 160.8 ms = 下限的 3.5 倍 → 差额全是 stall', x0, base+62, {size:12,color:AM});
+  }
+},
+
+/* ② 占用率 → 有效带宽 --------------------------------------- */
+{
+  t:'② 第二堵：占用率低时，带宽根本吃不满',
+  s:'第 12 章实测：8 个 block（64 warp，占用率 5.6%）就到 244.8 GB/s；但 1 个 block（8 warp）只有 41.6 GB/s —— 带宽是“被 warp 数喂出来的”。',
+  notes:[
+    '<b>带宽不是插上就有的</b>：显存能供 248.5 GB/s，但要有足够的 warp 同时发请求才吃得下。第 12 章的实测曲线：1 block（8 warp）41.6、2 blocks 84.7、4 blocks 180.7、8 blocks 244.8、12 blocks 247.8、24 blocks 248.3。',
+    '<b>转折点在哪</b>：8 个 block = 64 warp ≈ 占用率 5.6% 就到了墙的 98.5%。低于它，带宽与 warp 数近似成正比。',
+    '<b>所以“占用率”不是一个独立指标，它是带宽的乘数</b>：<code>有效带宽 = 248.5 × min(1, 占用率/12%)</code>。这就是沙盘里那条公式。',
+    '<b>反例就在上一步</b>：reg4 用 1024 线程/block，一个 SM 只装 1 个（1536÷1024=1.5），占用率只有 2/3 —— 它 4096 那档掉到 1.70×，一部分就是这里欠的。',
+    '<b>养成的习惯</b>：看到“带宽没跑满”，先问“warp 够不够”，再问“访存合不合并”，最后才怀疑显存本身。'
+  ],
+  draw(t){
+    const pts=[[1,41.6],[2,84.7],[4,180.7],[6,230.4],[8,244.8],[12,247.8],[24,248.3],[48,248.0],[144,246.6]];
+    const x0=120, y0=430, wplot=520, hplot=250;
+    line(x0, y0, x0+wplot, y0, {color:'#2b4450'});
+    line(x0, y0, x0, y0-hplot, {color:'#2b4450'});
+    label('GB/s', x0-70, y0-hplot+10, {size:11,color:T2});
+    label('block 数（对数）', x0+wplot/2, y0+22, {size:11,color:T2,align:'center'});
+    /* 理论带宽线 */
+    const yb=y0-hplot*(248.5/270);
+    line(x0, yb, x0+wplot, yb, {color:RD, w:1, dash:[4,4]});
+    label('显存墙 248.5 GB/s', x0+6, yb-8, {size:11,color:RD});
+    /* 曲线 */
+    const lx=b=>Math.log2(b);
+    const px=b=>x0+ (lx(b)/lx(144))*wplot;
+    const py=v=>y0-hplot*(v/270);
+    ctx.save();ctx.strokeStyle=CY;ctx.lineWidth=1.8;ctx.beginPath();
+    pts.forEach((p,i)=>{ const X=px(p[0]), Y=py(p[1]); i?ctx.lineTo(X,Y):ctx.moveTo(X,Y); });
+    ctx.stroke();ctx.restore();
+    pts.forEach(p=>{
+      const X=px(p[0]), Y=py(p[1]);
+      ctx.save();ctx.fillStyle=(p[0]<=8)?AM:CY;ctx.beginPath();ctx.arc(X,Y,3.4,0,7);ctx.fill();ctx.restore();
+      if(p[0]===1||p[0]===8) label(p[0]+' blk / '+p[1], X, Y-10, {size:10,color:T2,align:'center'});
+      if(p[0]===144) label(p[0]+' blk / '+p[1], X-4, Y+16, {size:10,color:T2,align:'right'});
+    });
+    label('8 个 block（64 warp, 5.6%）就到 98.5% → 拐点在 12% 以内', x0, 470, {size:12,color:AM});
+  }
+},
+
+/* ③ 复用次数 → 带宽墙 --------------------------------------- */
+{
+  t:'③ 第三堵：复用次数一变，带宽墙可以差 128 倍',
+  s:'朴素要搬 550 GB（2,210 ms），32 分块只要 17 GB（69 ms）。分块治的就是这堵墙 —— 前提是你真的撞在这堵墙上。',
+  notes:[
+    '<b>显存流量 = 2N³×4 ÷ 复用次数</b>。复用次数（reuse）就是“一个元素被读多少次才搬一次”的倒数 —— 朴素是 1 次搬 1 次（reuse=1），32×32 分块是搬一次用 32 次（reuse=32）。',
+    '<b>数字</b>：reuse 1 → 550 GB → 2,210 ms；reuse 32 → 17 GB → 69 ms；reuse 128 → 4.3 GB → 17 ms。<b>三档差 128 倍。</b>',
+    '<b>但 L2 会打折</b>：32 MB 的 L2 把很多“本该去显存”的读挡住了（命中约 120 ns），所以朴素实测 160 ms，而不是 2,210 ms —— 那条“550 GB”的账只有在工作集远大于 L2 时才真兑现。',
+    '<b>这就是为什么分块只拿到 1.2×</b>：它把带宽墙从 2,210 压到 69，但当时卡在指令墙（45）附近，压下来也没人用。',
+    '<b>反过来的教训</b>：reg4 在 4096 掉到 1.70×，正是因为 32×128 的块让 B 侧复用只有 32 次，而 A+B=128 MB 又装不进 L2 —— 带宽墙又抬头了。'
+  ],
+  draw(t){
+    const x0=120, base=430, bw=120, gap=90;
+    line(x0-20, base, x0+3*(bw+gap), base, {color:'#2b4450'});
+    const bars=[['reuse 1\n朴素',550,2210,RD],['reuse 32\n32分块',17,69,AM],['reuse 128\n128分块',4.3,17,GR]];
+    bars.forEach((b,i)=>{
+      const x=x0+i*(bw+gap);
+      const h=Math.max(6, (Math.log(b[2]/8)/Math.log(300))*320);
+      box(x, base-h, bw, h, {fill:b[3]+'2b', stroke:b[3], lw:1.4, r:4});
+      label(b[2]+' ms', x+bw/2, base-h-8, {size:12,color:b[3],align:'center',weight:'600'});
+      label(b[0], x+bw/2, base+22, {size:11,color:T1,align:'center'});
+      label(b[1]+' GB', x+bw/2, base-h+16, {size:11,color:b[3],align:'center'});
+    });
+    label('纵轴对数：三档相差 128 倍', x0-20, base+52, {size:11,color:T2});
+    label('L2（32 MB）会打折：朴素实测 160 ms，而不是 2,210 ms', x0, base+74, {size:12,color:AM});
+  }
+},
+
+/* ④ 三墙叠加：reg4 的 4096 为什么掉到 1.70 --------------- */
+{
+  t:'④ 修好一堵，下一堵立刻显形：reg4 的 4096 案例',
+  s:'指令墙降到 22.5 ms、带宽墙 69 ms，可实测 101.6 ms。差额来自占用率 2/3 和被 L2 漏过去的显存流量。',
+  notes:[
+    '<b>reg4 的三张牌</b>：指令 2.5 条/乘加 → 指令墙 22.5 ms；32×128 分块 → 复用到 32 次左右 → 带宽墙 69 ms；占用率 2/3 → 有效带宽打折。',
+    '<b>实测 101.6 ms 落在哪</b>：既不是 22.5 也不是 69，而是<b>两堵墙的叠加再乘上 stall</b>。这种“1.5 倍左右说不清”的差额，正常，属于“模型是下限、现实有 stall”。',
+    '<b>怎么查这个差额</b>：用 Nsight Compute 看 <code>sm__throughput</code>（算力利用率）和 <code>dram__throughput</code>（显存利用率）谁先到 60~70%。谁先满，谁就是那堵墙。这是下一章要用的工具。',
+    '<b>顺序不能反</b>：先看占用率够不够（<code>achieved occupancy</code>），再看显存吞吐（<code>dram throughput</code>），最后看指令发射（<code>issue slot utilization</code>）。顺序反了会追错墙。'
+  ],
+  draw(t){
+    const x0=110, base=430, bw=110, gap=60;
+    line(x0-20, base, x0+4*(bw+gap), base, {color:'#2b4450'});
+    const bars=[['指令墙',22.5,GR],['带宽墙',69,AM],['占用率欠账','2/3',RD],['实测',101.6,CY]];
+    bars.forEach((b,i)=>{
+      const x=x0+i*(bw+gap);
+      const h=(i===2)?70:Math.max(8,b[1]*3.2);
+      box(x, base-h, bw, h, {fill:b[2]+'2b', stroke:b[2], lw:1.4, r:4});
+      const txt=(i===2)?'66%':b[1]+' ms';
+      label(txt, x+bw/2, base-h-8, {size:12,color:b[2],align:'center',weight:'600'});
+      label(b[0], x+bw/2, base+22, {size:11,color:T1,align:'center'});
+    });
+    label('实测 = 两堵墙叠加 + 占用率欠的债 + stall，不是某一堵墙的值', x0, base+58, {size:12,color:AM});
+    label('判据：谁的利用率先到 60~70%，谁就是当前瓶颈（Nsight 一句话）', x0, base+80, {size:11,color:T2});
+  }
+},
+
+/* ⑤ 沙盘 ---------------------------------------------------- */
+{
+  t:'⑤ 沙盘：拖滑杆，看哪堵墙在拖后腿',
+  s:'调“每乘加指令数”“占用率”“复用次数”，两条柱子会互换高低 —— 高那根就是你现在该改的。',
+  notes:[
+    '<b>怎么用</b>：三根滑杆分别对应“优化指令数”“提高占用率”“提高复用”。拖到某一根柱子明显变高，就说明那堵墙开始主导。',
+    '<b>典型组合</b>：ipm 5 / 占用率 100% / reuse 1 = 朴素（指令墙最低，带宽墙最高 2,210 ms，但 L2 把它打折了）。ipm 2.5 / 占用率 66% / reuse 32 = reg4。',
+    '<b>沙盘只比较“谁最紧”，不预报绝对时间</b>：真实时间还要乘上 stall 系数（实测/下限 ≈ 3.5 倍）。任何“按公式算出精确毫秒”的承诺都是假的。',
+    '<b>三条通用规律</b>：① 降低 ipm 收益是线性的，但有 17.6 ms 地板；② 占用率低于 12% 时带宽随 warp 数线性掉；③ 复用次数翻倍，带宽墙就减半 —— 分块的收益只在这堵墙最高时才有意义。'
+  ],
+  draw(){
+    /* 三堵墙的柱子（读滑杆） */
+    const ipm=parseFloat(s1.value), occ=parseFloat(s2.value), reuse=reuseOf(parseInt(s3.value));
+    const ti=tInstr(ipm), tb=tBW(reuse, occ);
+    const x0=120, base=420, bw=150, gap=110;
+    line(x0-20, base, x0+2*(bw+gap), base, {color:'#2b4450'});
+    const maxV=Math.max(ti,tb,2210);
+    const sc=v=>Math.min(248, Math.max(4, (Math.log(v/8)/Math.log(2600))*330));
+    [['指令墙',ti,ti>tb?RD:GR,'45 × '+ipm.toFixed(2)+'/5'],['带宽墙',tb,tb>ti?RD:AM,reuse+'× 复用, 有效带宽 '+bEff(occ).toFixed(1)+' GB/s']]
+      .forEach((b,i)=>{
+        const x=x0+i*(bw+gap), h=sc(b[1]);
+        box(x, base-h, bw, h, {fill:b[2]+'30', stroke:b[2], lw:b[1]===Math.max(ti,tb)?2.2:1.4, r:5});
+        label(b[1].toFixed(b[1]>100?0:1)+' ms', x+bw/2, base-h-8, {size:13,color:b[2],align:'center',weight:'700'});
+        label(b[0], x+bw/2, base+16, {size:12,color:T1,align:'center'});
+        label(b[3], x+bw/2, base+33, {size:10,color:T2,align:'center'});
+      });
+    const win = ti>tb ? '指令墙' : '带宽墙';
+    const advice = ti>tb ? '→ 减指令：加寄存器块、用 float4 读' : '→ 减流量：加大分块、提高复用';
+    box(x0-10, 470, 700, 46, {fill:'rgba(53,214,230,.08)', stroke:CY, lw:1, r:8});
+    label('现在卡在：'+win+'　'+advice, x0+6, 499, {size:13,color:CY,weight:'600'});
+    label('算力地板 17.6 ms 永远兜底', x0+690, 499, {size:9,color:T2,align:'right'});
+  }
+}
+];
+
+const s1=document.getElementById('s1'), s2=document.getElementById('s2'), s3=document.getElementById('s3');
+const v1=document.getElementById('v1'), v2=document.getElementById('v2'), v3=document.getElementById('v3');
+function syncSliders(){
+  v1.textContent=parseFloat(s1.value).toFixed(2);
+  v2.textContent=s2.value+'%';
+  v3.textContent=reuseOf(parseInt(s3.value))+'×';
+}
+[s1,s2,s3].forEach(el=>el.addEventListener('input', syncSliders));
+syncSliders();
+
+let cur=0, playing=true, t0=performance.now();
+const nav=document.getElementById('nav');
+STEPS.forEach((s,i)=>{ const b=document.createElement('button');
+  b.textContent=(i+1)+'. '+s.t.replace(/^[①-⑤]\s*/,'').split('：')[0]; b.onclick=()=>go(i,true); nav.appendChild(b); });
+
+function go(i,stop){
+  cur=Math.max(0,Math.min(STEPS.length-1,i));
+  if(stop) playing=false;
+  t0=performance.now();
+  [...nav.children].forEach((b,k)=>b.classList.toggle('on',k===cur));
+  document.getElementById('hn').textContent='第 '+(cur+1)+' / 5 幕';
+  document.getElementById('ht').textContent=STEPS[cur].t;
+  document.getElementById('hs').textContent=STEPS[cur].s;
+  document.getElementById('cnt').textContent=(cur+1)+' / 5';
+  document.getElementById('prog').style.width=((cur+1)/STEPS.length*100)+'%';
+  document.getElementById('sand').style.display=(cur===4)?'block':'none';
+  document.getElementById('notes').innerHTML=STEPS[cur].notes.map(n=>`<li><span>${n}</span></li>`).join('');
+}
+document.getElementById('prev').onclick=()=>go(cur-1,true);
+document.getElementById('next').onclick=()=>go(cur+1,true);
+document.getElementById('play').onclick=(e)=>{playing=!playing;e.currentTarget.textContent=playing?'❚❚':'▶';};
+document.addEventListener('keydown',e=>{
+  if(e.key===' '){e.preventDefault();document.getElementById('play').click();}
+  if(e.key==='ArrowRight')go(cur+1,true);
+  if(e.key==='ArrowLeft')go(cur-1,true);
+});
+
+function frame(){
+  ctx.fillStyle=BG; ctx.fillRect(0,0,W,H);
+  ctx.save();ctx.globalAlpha=.03;ctx.strokeStyle='#fff';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  ctx.restore();
+  STEPS[cur].draw();
+  requestAnimationFrame(frame);
+}
+go(0,false); requestAnimationFrame(frame);
+</script>
+</body>
+</html>
+
+

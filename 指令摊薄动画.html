@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>指令摊薄动画 · 20 条变 10 条是怎么发生的</title>
+<style>
+  :root{ --bg:#080c10; --panel:#0f151b; --line:#1d2833; --t1:#e6edf3; --t2:#8b9aa7; --cy:#35d6e6; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--t1);
+        font-family:-apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  .wrap{ max-width:1080px; margin:0 auto; padding:18px 20px 40px; }
+  .hdr{ display:flex; align-items:baseline; gap:12px; margin-bottom:10px; }
+  .hdr h1{ font-size:17px; margin:0; font-weight:600; }
+  .hdr span{ font-size:12px; color:var(--t2); }
+  .tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+  .tabs button{ background:var(--panel); color:var(--t2); border:1px solid var(--line);
+        border-radius:7px; padding:5px 11px; font-size:12px; cursor:pointer; }
+  .tabs button.on{ color:#04141a; background:var(--cy); border-color:var(--cy); font-weight:600; }
+  .stage{ position:relative; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#0a1015; }
+  canvas{ display:block; width:100%; height:auto; }
+  .bar{ display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar button{ width:34px; height:26px; border-radius:6px; background:var(--panel);
+        color:var(--t2); border:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .bar .prog{ flex:1; height:5px; background:#16202a; border-radius:3px; overflow:hidden; }
+  .bar .prog i{ display:block; height:100%; background:var(--cy); width:0; }
+  .bar em{ font-style:normal; font-size:12px; color:var(--t2); }
+  .ctrl{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:12px 16px; display:none; }
+  .ctrl .row{ display:flex; align-items:center; gap:12px; margin:8px 0; }
+  .ctrl .row label{ width:150px; font-size:13px; color:var(--t2); }
+  .ctrl .row input[type=range]{ flex:1; accent-color:var(--cy); }
+  .ctrl .row b{ width:96px; text-align:right; font-size:13px; color:var(--cy); font-variant-numeric:tabular-nums; }
+  .notes{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:14px 18px; font-size:13.5px; line-height:1.85; color:var(--t2); }
+  .notes h3{ margin:0 0 6px; font-size:13px; color:var(--cy); font-weight:600; }
+  .notes p{ margin:0; }
+  .hint{ margin-top:8px; font-size:11.5px; color:#5d6b77; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><h1>指令摊薄：不是把指令删掉，是把分母做大</h1><span>RTX 4060 Laptop · 24 SM · 2.535 GHz</span></div>
+
+  <div class="tabs">
+    <button id="b0" class="on">1. 一条乘加 5 条指令</button>
+    <button id="b1">2. 8×8 块喂饱 64 次</button>
+    <button id="b2">3. 成本曲线贴地</button>
+    <button id="b3">4. 沙盘：拖块大小</button>
+    <button id="b4">5. 实测阶梯</button>
+  </div>
+
+  <div class="stage"><canvas id="cv"></canvas></div>
+
+  <div class="bar">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="prog"><i id="prog"></i></div>
+    <em id="cnt">1 / 4</em>
+  </div>
+
+  <div class="ctrl" id="ctrl">
+    <div class="row">
+      <label>寄存器块边长 B（每变 1 换一档）</label>
+      <input id="sB" type="range" min="1" max="16" step="1" value="1">
+      <b id="vB">1</b>
+    </div>
+    <div class="hint">B=1 就是朴素版（每线程算 1 个元素），B=8 就是上面那 8×8 块。拖到底看成本会不会掉到 1 以下。</div>
+  </div>
+
+  <div class="notes">
+    <h3 id="nt">为什么一条乘加要 5 条指令</h3>
+    <p id="np">加载中…</p>
+  </div>
+  <div class="hint">空格 = 下一幕　◀ ▶ 切幕　第 4 幕可拖滑杆</div>
+</div>
+
+<script>
+/* ============ 基础设施 ============ */
+var cv = document.getElementById('cv');
+var ctx = cv.getContext('2d');
+var W = 1000, H = 540;
+function fit(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr;
+  cv.style.aspectRatio = W + '/' + H;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+var T1='#e6edf3', T2='#8b9aa7', T3='#5d6b77', CY='#35d6e6', RD='#ff6b6b',
+    GR='#48d597', BL='#4a9eff', YL='#e8c46a', PANEL='#101820', LINE='#1d2833';
+
+function txt(s, x, y, o){
+  o = o || {};
+  var size = o.size || 13, color = o.color || T1, align = o.align || 'left';
+  var weight = o.weight || '400', base = o.base || 'middle';
+  ctx.font = weight + ' ' + size + 'px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = base;
+  ctx.fillText(s, x, y);
+}
+function box(x, y, w, h, o){
+  o = o || {};
+  var r = (o.r === undefined) ? 5 : o.r;
+  ctx.beginPath();
+  ctx.moveTo(x+r, y); ctx.lineTo(x+w-r, y); ctx.quadraticCurveTo(x+w, y, x+w, y+r);
+  ctx.lineTo(x+w, y+h-r); ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  ctx.lineTo(x+r, y+h); ctx.quadraticCurveTo(x, y+h, x, y+h-r);
+  ctx.lineTo(x, y+r); ctx.quadraticCurveTo(x, y, x+r, y);
+  ctx.closePath();
+  if (o.fill){ ctx.fillStyle = o.fill; ctx.fill(); }
+  if (o.stroke){ ctx.strokeStyle = o.stroke; ctx.lineWidth = o.lw || 1; ctx.stroke(); }
+}
+function line(x1,y1,x2,y2,color,w,dash){
+  ctx.beginPath(); ctx.setLineDash(dash || []); ctx.strokeStyle = color;
+  ctx.lineWidth = w || 1; ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.setLineDash([]);
+}
+var clamp = function(v,a,b){ return Math.min(b, Math.max(a, v)); };
+
+/* 成本模型：1 条 FFMA + 每步 2 条 load 摊到 B^2 + 5 条记账摊到 B^2 */
+function cost(B){ return 1 + 2/B + 5/(B*B); }
+var NAIVE_MS = 159.6;   /* 4096 朴素版实测 ms */
+var WALL_MS  = 45.0;    /* 指令墙 */
+var FLOOR_MS = 17.6;    /* 算力地板 */
+
+/* ============ 幕数据 ============ */
+var scenes = [
+  { dur: 7,  nt: '为什么一条乘加要 5 条指令',
+    np: 'GPU 不会「一次算一个乘加」，它每次只发一条指令。要完成 C[i][j] += A[i][k] * B[k][j]，至少得有：读 A、读 B、乘加本身、算下一个地址、判循环有没有结束 —— 5 条。所以「每个乘加花几条指令」这个比值，就是指令墙的形状。' },
+  { dur: 8,  nt: '8×8 块：同样的 16 条 load，喂 64 次乘加',
+    np: '关键不是把指令变少，而是让它一次干更多活：a0 这一块 A 元素被同一行的 8 个输出共用，b0 被同一列的 8 个输出共用。于是每换一次 k，只搬 16 条 load，却产出 64 次乘加 —— 分母从 1 变成 64。' },
+  { dur: 7,  nt: '成本曲线：趋近 1，但永远掉不到 1 以下',
+    np: '成本 = 1 + 2/B + 5/B²。B 从 1 到 8 掉了 3.7；从 8 到 16 只掉了 0.06。也就是说 8×8 之后再加寄存器，几乎是白费 —— 因为每条乘加至少还得有 1 条 FFMA。' },
+  { dur: 6,  nt: '沙盘：拖块大小，看它还压不压在指令墙上',
+    np: '「理论时间」按纯指令受限折算：实测 159.6 ms（成本 5.0）→ 成本 c 时约 159.6 × c/5。拖到 B=8 会掉到 45 ms 附近：这时指令墙不再是最紧的那堵，瓶颈换成带宽和算力 —— 所以后面再加块，加速比会明显掉。' },
+  { dur: 7,  nt: '实测阶梯：预测 51 ms，真跑出来 26 ms',
+    np: '4096 的四个版本：朴素 163.8 ms → 分块 131.3 → reg4 101.6 → reg8 26.2 ms。按"成本线性外推"，reg8 应该只到 51 ms 左右，实测快了一倍 —— 因为换块不只省指令，还顺手把占用率从 1 个 block 提到 3 个、把共享内存复用率拉到 16 倍。**加速比是几根绳一起松的合成结果，不能只算一根绳就交卷。** 另外 26 ms 已经穿过 45 ms 那条线：那条线是"朴素指令量"的地板，块变大后指令总量自己少了，地板跟着下移。' }
+];
+
+/* ============ 绘制入口 ============ */
+var idx = 0, t = 0, playing = true, last = 0;
+
+function drawScene(i, p){
+  ctx.clearRect(0, 0, W, H);
+  if (i === 0) s1(p);
+  else if (i === 1) s2(p);
+  else if (i === 2) s3(p);
+  else if (i === 3) s4(p);
+  else s5(p);
+}
+
+/* ---------- 幕 1：一条乘加的 5 条指令 ---------- */
+function s1(p){
+  txt('① 一次乘加，其实要 5 条指令', 40, 56, {size:20, weight:'600'});
+  txt('图里 5 个方块是同一件事流水线上的 5 步，只有第 3 步在真算', 40, 88, {size:12.5, color:T2});
+
+  var items = [
+    { k:'LDG',  t:'读 A[i][k]',  c:BL },
+    { k:'LDG',  t:'读 B[k][j]',  c:BL },
+    { k:'FFMA', t:'乘加本身',    c:CY },
+    { k:'IADD', t:'算下一个地址', c:T3 },
+    { k:'ISETP',t:'判循环结束',  c:T3 }
+  ];
+  var bw = 150, gap = 22, total = items.length*bw + (items.length-1)*gap;
+  var x0 = (W - total)/2, y = 190, bh = 88;
+  var shown = clamp(p * 5.6, 0, 5);
+
+  for (var i = 0; i < items.length; i++){
+    var k = clamp(shown - i, 0, 1);
+    if (k <= 0) continue;
+    var x = x0 + i*(bw+gap);
+    var main = (i === 2);
+    ctx.globalAlpha = k;
+    box(x, y + (1-k)*10, bw, bh, {
+      fill: main ? 'rgba(53,214,230,.12)' : 'rgba(74,158,255,.07)',
+      stroke: main ? CY : LINE, lw: main ? 1.6 : 1, r:8
+    });
+    txt(items[i].k, x + bw/2, y + 34 + (1-k)*10, {size:16, color: items[i].c, align:'center', weight:'600'});
+    txt(items[i].t, x + bw/2, y + 64 + (1-k)*10, {size:11.5, color:T2, align:'center'});
+    /* 块序号 */
+    txt(String(i+1), x + 12, y + 16 + (1-k)*10, {size:10, color:T3});
+    ctx.globalAlpha = 1;
+  }
+
+  if (p > 0.85){
+    txt('5 条指令  →  1 次乘加   ⇒   成本 5.0 条 / 乘加', W/2, 340, {size:18, color:CY, align:'center', weight:'600'});
+  }
+  if (p > 0.95){
+    txt('4096 朴素版整机约 1.07e10 条 warp 指令；发射率 24×4×2.535e9 = 2.4e11 条/秒', 40, 410, {size:12.5, color:T2});
+    txt('⇒  1.07e10 ÷ 2.4e11 ≈ 45 ms　—— 这就是指令墙', 40, 438, {size:13, color:YL});
+    txt('注意：45 ms 是「便宜的指令」，少一条都换不来真乘加；它只是地板，不是目标', 40, 466, {size:11.5, color:T3});
+  }
+}
+
+/* ---------- 幕 2：8×8 块 ---------- */
+function s2(p){
+  txt('② 8×8 块：16 条 load，喂 64 次乘加', 40, 56, {size:20, weight:'600'});
+  txt('块里的 a0 被同一行 8 个输出共用，b0 被同一列 8 个输出共用', 40, 88, {size:12.5, color:T2});
+
+  /* 左：16 个 load 方块 */
+  var lx = 92, ly = 180, sw = 34, sh = 26, sg = 6;
+  var loads = 0;
+  for (var r = 0; r < 2; r++){
+    for (var c = 0; c < 8; c++){
+      var order = r*8 + c;
+      var k = clamp(p*2.9 - order*0.05, 0, 1);
+      if (k <= 0) continue;
+      ctx.globalAlpha = k;
+      box(lx + c*(sw+sg), ly + r*40, sw, sh, {fill:'rgba(74,158,255,.16)', stroke:BL, r:4});
+      txt((r === 0 ? 'a' : 'b') + c, lx + c*(sw+sg) + sw/2, ly + r*40 + sh/2, {size:10, color:BL, align:'center'});
+      ctx.globalAlpha = 1;
+      loads++;
+    }
+  }
+  txt('16 条 load', lx + (8*(sw+sg))/2 - 3, 140, {size:13, color:BL, align:'center', weight:'600'});
+  txt('（每换一次 k 只搬这一批）', lx + (8*(sw+sg))/2 - 3, 288, {size:11, color:T3, align:'center'});
+
+  /* 中：箭头 */
+  if (p > 0.3){
+    var ax = 372, ay = 216;
+    line(ax, ay, ax + 44, ay, CY, 2);
+    ctx.beginPath(); ctx.moveTo(ax+44, ay); ctx.lineTo(ax+34, ay-7);
+    ctx.lineTo(ax+34, ay+7); ctx.closePath(); ctx.fillStyle = CY; ctx.fill();
+    txt('摊薄', ax + 22, ay - 16, {size:11, color:CY, align:'center'});
+  }
+
+  /* 右：64 个 FFMA 格 */
+  var gx = 448, gy = 150, gw = 40, gh = 34, gg = 5;
+  var lit = 0;
+  for (var rr = 0; rr < 8; rr++){
+    for (var cc = 0; cc < 8; cc++){
+      var o2 = rr*8 + cc;
+      var kk = clamp(p*1.75 - 0.55 - o2*0.006, 0, 1);
+      var X = gx + cc*(gw+gg), Y = gy + rr*(gh+gg);
+      box(X, Y, gw, gh, {fill: kk > 0 ? 'rgba(72,213,151,' + (0.10 + kk*0.16) + ')' : 'rgba(255,255,255,.03)',
+                         stroke: kk > 0 ? GR : LINE, r:4});
+      if (kk > 0.6){ txt('C' + rr + cc, X + gw/2, Y + gh/2, {size:9, color:'#a9e9c9', align:'center'}); lit++; }
+    }
+  }
+  txt('64 次乘加', gx + (8*(gw+gg))/2 - 3, 126, {size:13, color:GR, align:'center', weight:'600'});
+  txt(lit + ' / 64', gx + (8*(gw+gg))/2 - 3, 470, {size:11, color:T2, align:'center'});
+
+  if (p > 0.75){
+    txt('80~85 条指令换 64 次乘加 ⇒ 约 1.3 条 / 乘加（原来 5.0）', 40, 500, {size:17, color:CY, weight:'600'});
+  }
+  if (p > 0.9){
+    txt('同一堆 load 的产出翻了 4 倍 —— 这才叫「把 20 条摊成 10 条」', 40, 524, {size:12, color:T2});
+  }
+}
+
+/* ---------- 幕 3：成本曲线 ---------- */
+function s3(p){
+  txt('③ 成本曲线：越往右越省，但省不穿 1.0', 40, 56, {size:20, weight:'600'});
+  txt('B = 寄存器块的边长（每线程算 B×B 个输出）', 40, 88, {size:12.5, color:T2});
+
+  var arr = [1, 2, 4, 8, 16];
+  var base = 470, cw = 104, gapx = 46;
+  var x0 = 120;
+  var maxC = 5.0, scale = 40;
+
+  /* 地板线 */
+  var yfloor = base - 1 * scale;
+  line(80, yfloor, 940, yfloor, GR, 1.4, [6,5]);
+  txt('地板 1.0：每条乘加至少一条 FFMA', 936, yfloor + 17, {size:11, color:GR, align:'right'});
+
+  for (var i = 0; i < arr.length; i++){
+    var B = arr[i], c = cost(B);
+    var k = clamp(p * 5.2 - i, 0, 1);
+    if (k <= 0) continue;
+    var h = c * scale * k;
+    var x = x0 + i*(cw+gapx);
+    var isN = (B === 1);
+    box(x, base - h, cw, h, {fill: isN ? 'rgba(255,107,107,.16)' : 'rgba(53,214,230,.13)',
+                             stroke: isN ? RD : CY, lw:1.4, r:5});
+    txt((isN ? '5.00' : c.toFixed(2)), x + cw/2, base - h + 20, {size:13, color: isN ? '#ffd7d7' : '#bff4fb', align:'center', weight:'600'});
+    txt('B=' + B, x + cw/2, base + 20, {size:12, color:T1, align:'center'});
+    txt(isN ? '朴素：1 个元素' : (B === 16 ? '16×16' : B + '×' + B + ' 块'), x + cw/2, base + 40, {size:10.5, color:T2, align:'center'});
+  }
+
+  if (p > 0.8){
+    txt('cost = 1 + 2/B + 5/B²', 940, 236, {size:12.5, color:T2, align:'right'});
+    txt('B 1→8：省 3.7×（这是最值钱的一段）', 940, 262, {size:12, color:CY, align:'right'});
+    txt('B 8→16：只再省 0.06，白烧寄存器还挤占用率', 940, 286, {size:12, color:YL, align:'right'});
+  }
+}
+
+/* ---------- 幕 4：沙盘 ---------- */
+var Bval = 1;
+function s4(p){
+  txt('④ 沙盘：拖块大小，看它离开指令墙没有', 40, 56, {size:20, weight:'600'});
+  txt('柱高 = 理论时间（按纯指令受限折算）；两条虚线是两道地板', 40, 88, {size:12.5, color:T2});
+
+  var c = cost(Bval);
+  var time = NAIVE_MS * c / 5;
+  var base = 470, scale = 2.05;  /* 160 ms -> 328 px */
+
+  var ywall  = base - WALL_MS * scale;
+  var yflr   = base - FLOOR_MS * scale;
+  line(120, ywall, 900, ywall, YL, 1.4, [7,5]);
+  txt('指令墙 45 ms', 900, ywall - 12, {size:11.5, color:YL, align:'right'});
+  line(120, yflr, 900, yflr, GR, 1.2, [6,5]);
+  txt('算力地板 17.6 ms', 200, yflr - 12, {size:11, color:GR});
+
+  var h = Math.min(330, time * scale);
+  var over = time > WALL_MS;
+  box(250, base - h, 120, h, {fill: over ? 'rgba(255,107,107,.18)' : 'rgba(53,214,230,.15)',
+                              stroke: over ? RD : CY, lw:1.5, r:6});
+  txt(time.toFixed(1) + ' ms', 310, base - h - 14, {size:14, color: over ? RD : CY, align:'center', weight:'600'});
+  txt('你的 kernel', 310, base + 20, {size:12, color:T1, align:'center'});
+
+  /* 成本条 */
+  var hc = Math.min(330, c * 66);
+  box(620, base - hc, 120, hc, {fill:'rgba(74,158,255,.14)', stroke:BL, lw:1.3, r:6});
+  txt(c.toFixed(2) + ' 条/乘加', 680, base - hc - 14, {size:14, color:BL, align:'center', weight:'600'});
+  txt('指令成本', 680, base + 20, {size:12, color:T1, align:'center'});
+
+  /* 判定 */
+  if (!over){
+    txt('已穿过指令墙：现在最紧的是带宽 / 算力 → 加速比会掉', 40, 508, {size:13.5, color:GR});
+  } else {
+    txt('还压在指令墙上：这条限制还没松，加块就是在买时间', 40, 508, {size:13.5, color:RD});
+  }
+  txt('B=' + Bval + ' → cost ' + c.toFixed(2) + ' → ' + (c/5).toFixed(2) + '× 指令预算　（实测 4096 朴素 159.6 ms 为基准）',
+      40, 532, {size:11.5, color:T3});
+}
+
+/* ---------- 幕 5：实测阶梯 ---------- */
+function s5(p){
+  txt('⑤ 实测阶梯：预测 51 ms，真跑出来 26 ms', 40, 56, {size:20, weight:'600'});
+  txt('N=4096，同一张卡上的四个版本（倍数是相对朴素）', 40, 88, {size:12.5, color:T2});
+
+  var arr = [
+    {n:'naive',  v:163.8, r:'1.00×', c:'#ff6b6b'},
+    {n:'tiled 32', v:131.3, r:'1.25×', c:T2},
+    {n:'reg4',   v:101.6, r:'1.61×', c:BL},
+    {n:'reg8',   v:26.2,  r:'6.26×', c:GR}
+  ];
+  var base = 470, scale = 1.9, bw = 150, gap = 40;
+  var x0 = (W - (arr.length*bw + (arr.length-1)*gap)) / 2;
+
+  var y51 = base - 51 * scale, y45 = base - 45 * scale;
+  line(80, y51, 920, y51, YL, 1.3, [6,5]);
+  txt('51 ms 预测', 938, y51 - 12, {size:11, color:YL, align:'right'});
+  line(80, y45, 920, y45, '#6b7a86', 1.2, [3,4]);
+  txt('45 ms 地板', 938, y45 + 16, {size:10.5, color:'#6b7a86', align:'right'});
+
+  for (var i = 0; i < arr.length; i++){
+    var k = clamp(p * 4.4 - i, 0, 1);
+    if (k <= 0) continue;
+    var h = arr[i].v * scale * k;
+    var x = x0 + i*(bw+gap);
+    box(x, base - h, bw, h, {fill:'rgba(255,255,255,.05)', stroke:arr[i].c, lw:1.5, r:6});
+    txt(arr[i].v.toFixed(1) + ' ms', x + bw/2, base - h + 20, {size:13, color:'#dbe9f2', align:'center', weight:'600'});
+    txt(arr[i].n, x + bw/2, base + 20, {size:12.5, color:T1, align:'center'});
+    txt(arr[i].r, x + bw/2, base + 40, {size:11, color:arr[i].c, align:'center'});
+  }
+
+  if (p > 0.85){
+    txt('两条虚线：45 ms 是朴素指令量的地板，51 ms 是成本线性外推的预测', 60, 128, {size:12, color:T3});
+    txt('实测 26 ms 两条都穿了：加块不只省指令，还顺手换了占用率和复用率', 60, 148, {size:12, color:T3});
+  }
+}
+
+/* ============ 循环 / 交互 ============ */
+function render(){
+  var sc = scenes[idx];
+  drawScene(idx, sc.dur > 0 ? clamp(t/sc.dur, 0, 1) : 1);
+  document.getElementById('prog').style.width = (clamp(t/sc.dur,0,1)*100) + '%';
+  document.getElementById('cnt').textContent = (idx+1) + ' / ' + scenes.length;
+  for (var i = 0; i < scenes.length; i++){
+    document.getElementById('b' + i).className = (i === idx) ? 'on' : '';
+  }
+  document.getElementById('ctrl').style.display = (idx === 3) ? 'block' : 'none';
+}
+
+function go(i, freeze){
+  idx = clamp(i, 0, scenes.length-1);
+  t = freeze ? scenes[idx].dur : 0;
+  playing = !freeze;
+  document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+  document.getElementById('nt').textContent = scenes[idx].nt;
+  document.getElementById('np').textContent = scenes[idx].np;
+  render();
+}
+window.go = go;
+
+function loop(ts){
+  if (!last) last = ts;
+  var dt = (ts - last)/1000; last = ts;
+  if (playing){
+    t = Math.min(scenes[idx].dur, t + dt);
+    if (t >= scenes[idx].dur) playing = false;
+    document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+
+document.getElementById('b0').onclick = function(){ go(0, false); };
+document.getElementById('b1').onclick = function(){ go(1, false); };
+document.getElementById('b2').onclick = function(){ go(2, false); };
+document.getElementById('b3').onclick = function(){ go(3, false); };
+document.getElementById('b4').onclick = function(){ go(4, false); };
+document.getElementById('prev').onclick = function(){ go(Math.max(0, idx-1), false); };
+document.getElementById('next').onclick = function(){ go(Math.min(scenes.length-1, idx+1), false); };
+document.getElementById('play').onclick = function(){
+  if (playing){ playing = false; }
+  else { if (t >= scenes[idx].dur) t = 0; playing = true; }
+  document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+};
+
+var sB = document.getElementById('sB'), vB = document.getElementById('vB');
+sB.oninput = function(){
+  Bval = parseInt(sB.value, 10);
+  vB.textContent = Bval;
+  render();
+};
+
+window.addEventListener('keydown', function(e){
+  if (e.code === 'Space'){ e.preventDefault(); go(Math.min(scenes.length-1, idx+1), false); }
+  if (e.key === 'ArrowRight'){ go(Math.min(scenes.length-1, idx+1), false); }
+  if (e.key === 'ArrowLeft'){ go(Math.max(0, idx-1), false); }
+});
+window.addEventListener('resize', function(){ fit(); render(); });
+
+go(0, false);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+
+
+
+
+
+
+
