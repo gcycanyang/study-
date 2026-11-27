@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双缓冲动画 · 把「等内存」的时间塞进「算」的时间里</title>
+<style>
+  :root{ --bg:#080c10; --panel:#0f151b; --line:#1d2833; --t1:#e6edf3; --t2:#8b9aa7; --cy:#35d6e6; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--t1);
+        font-family:-apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  .wrap{ max-width:1080px; margin:0 auto; padding:18px 20px 40px; }
+  .hdr{ display:flex; align-items:baseline; gap:12px; margin-bottom:10px; }
+  .hdr h1{ font-size:17px; margin:0; font-weight:600; }
+  .hdr span{ font-size:12px; color:var(--t2); }
+  .tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+  .tabs button{ background:var(--panel); color:var(--t2); border:1px solid var(--line);
+        border-radius:7px; padding:5px 11px; font-size:12px; cursor:pointer; }
+  .tabs button.on{ color:#04141a; background:var(--cy); border-color:var(--cy); font-weight:600; }
+  .stage{ position:relative; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#0a1015; }
+  canvas{ display:block; width:100%; height:auto; }
+  .bar{ display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar button{ width:34px; height:26px; border-radius:6px; background:var(--panel);
+        color:var(--t2); border:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .bar .prog{ flex:1; height:5px; background:#16202a; border-radius:3px; overflow:hidden; }
+  .bar .prog i{ display:block; height:100%; background:var(--cy); width:0; }
+  .bar em{ font-style:normal; font-size:12px; color:var(--t2); }
+  .ctrl{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:12px 16px; display:none; }
+  .ctrl .row{ display:flex; align-items:center; gap:12px; margin:8px 0; }
+  .ctrl .row label{ width:190px; font-size:13px; color:var(--t2); }
+  .ctrl .row input[type=range]{ flex:1; accent-color:var(--cy); }
+  .ctrl .row b{ width:110px; text-align:right; font-size:13px; color:var(--cy); font-variant-numeric:tabular-nums; }
+  .notes{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:14px 18px; font-size:13.5px; line-height:1.85; color:var(--t2); }
+  .notes h3{ margin:0 0 6px; font-size:13px; color:var(--cy); font-weight:600; }
+  .notes p{ margin:0; }
+  .hint{ margin-top:8px; font-size:11.5px; color:#5d6b77; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><h1>双缓冲：让「等内存」和「算乘加」同时发生</h1><span>reg8 26.56 ms · 算力地板 17.6 ms · 中间那 9 ms 就是在等</span></div>
+
+  <div class="tabs">
+    <button id="b0" class="on">1. 现在的流水</button>
+    <button id="b1">2. 双缓冲的流水</button>
+    <button id="b2">3. 为什么要靠寄存器</button>
+    <button id="b3">4. 沙盘：拖比例</button>
+    <button id="b4">5. 实测：19.04 ms</button>
+  </div>
+
+  <div class="stage"><canvas id="cv"></canvas></div>
+
+  <div class="bar">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="prog"><i id="prog"></i></div>
+    <em id="cnt">1 / 4</em>
+  </div>
+
+  <div class="ctrl" id="ctrl">
+    <div class="row">
+      <label>一步的「等」占「算」的比例</label>
+      <input id="sR" type="range" min="0" max="100" step="1" value="33">
+      <b id="vR">0.33</b>
+    </div>
+    <div class="hint">拖到 0：算得慢、等得少，双缓冲几乎白做。拖到 100：等的时间和算的一样长，双缓冲能省一半。</div>
+  </div>
+
+  <div class="notes">
+    <h3 id="nt">现在这版 kernel 在等</h3>
+    <p id="np">加载中…</p>
+  </div>
+  <div class="hint">空格 = 下一幕　◀ ▶ 切幕　第 4 幕可拖滑杆</div>
+</div>
+
+<script>
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var W_ = 1000, H = 540;
+function fit(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = W_ * dpr; cv.height = H * dpr;
+  cv.style.aspectRatio = W_ + '/' + H;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+var T1='#e6edf3', T2='#8b9aa7', T3='#5d6b77', CY='#35d6e6', RD='#ff6b6b',
+    GR='#48d597', BL='#4a9eff', YL='#e8c46a', LINE='#1d2833';
+function txt(s,x,y,o){
+  o = o||{};
+  ctx.font = (o.weight||'400') + ' ' + (o.size||13) + 'px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = o.color||T1; ctx.textAlign = o.align||'left'; ctx.textBaseline = o.base||'middle';
+  ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,o){
+  o = o||{}; var r = o.r===undefined?4:o.r;
+  if (w <= 0 || h <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+  if(o.fill){ ctx.fillStyle=o.fill; ctx.fill(); }
+  if(o.stroke){ ctx.strokeStyle=o.stroke; ctx.lineWidth=o.lw||1; ctx.stroke(); }
+}
+function line(x1,y1,x2,y2,c,w,dash){
+  ctx.beginPath(); ctx.setLineDash(dash||[]); ctx.strokeStyle=c; ctx.lineWidth=w||1;
+  ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); ctx.setLineDash([]);
+}
+var clamp = function(v,a,b){ return Math.min(b, Math.max(a, v)); };
+
+/* 时间轴：把 0..total 周期映射到 x */
+var AX0 = 150, AXW = 760;
+function X(t, total){ return AX0 + AXW * (t / total); }
+
+/* 画一条时间轴（rows 由 {y, h, segs:[{a,b,type,label}]} 组成） */
+function axes(total, rows, p, opts){
+  opts = opts||{};
+  line(AX0, 170, AX0 + AXW, 170, LINE, 1);
+  txt('时间 →', AX0 + AXW, 152, {size:11, color:T3, align:'right'});
+  var now = total * clamp(p * 1.15, 0, 1);
+  for (var i = 0; i < rows.length; i++){
+    var r = rows[i];
+    txt(r.name, AX0 - 12, r.y + r.h/2, {size:12, color:T2, align:'right'});
+    box(AX0, r.y, AXW, r.h, {fill:'rgba(255,255,255,.02)', stroke:LINE, r:3});
+    for (var s = 0; s < r.segs.length; s++){
+      var g = r.segs[s];
+      if (g.a >= now) continue;
+      var x1 = X(g.a, total), x2 = X(Math.min(g.b, now), total);
+      var col = g.type === 'busy' ? CY : (g.type === 'idle' ? '#243240' : (g.type === 'calc' ? GR : BL));
+      box(x1, r.y, x2 - x1, r.h, {fill: col === CY ? 'rgba(53,214,230,.22)' :
+                                  (col === GR ? 'rgba(72,213,151,.20)' : 'rgba(36,50,64,.75)'),
+                                  stroke: col, lw:1, r:3});
+      if (g.label && x2 - x1 > 54) txt(g.label, (x1+x2)/2, r.y + r.h/2, {size:11, color:T1, align:'center'});
+    }
+  }
+  /* 游标 */
+  var cx = X(now, total);
+  line(cx, 150, cx, 470, 'rgba(255,255,255,.25)', 1);
+}
+
+function legend(y){
+  box(150, y, 14, 14, {fill:'rgba(53,214,230,.22)', stroke:CY, r:2});
+  txt('搬数据（显存 → 共享内存）', 172, y + 7, {size:11, color:T2});
+  box(360, y, 14, 14, {fill:'rgba(36,50,64,.75)', stroke:'#243240', r:2});
+  txt('空转/等待', 382, y + 7, {size:11, color:T2});
+  box(500, y, 14, 14, {fill:'rgba(72,213,151,.20)', stroke:GR, r:2});
+  txt('算乘加（FFMA）', 522, y + 7, {size:11, color:T2});
+}
+
+/* ============ 幕 1 ============ */
+function s1(p){
+  txt('① 现在的流水：load → 等 → 算 → 等，一半时间在干等', 40, 56, {size:20, weight:'600'});
+  txt('每换一块 k：先把下一片搬进共享内存，sync 一下，才能开始算', 40, 88, {size:12.5, color:T2});
+
+  var total = 8;                 /* 2 步 × (1 搬运 + 3 计算) */
+  var rows = [
+    { name:'搬数据', y:196, h:34, segs:[
+        {a:0, b:1, type:'busy', label:'load k'},
+        {a:1, b:4, type:'idle', label:'空等'},
+        {a:4, b:5, type:'busy', label:'load k+1'},
+        {a:5, b:8, type:'idle', label:'空等'} ] },
+    { name:'算乘加', y:250, h:34, segs:[
+        {a:0, b:1, type:'idle', label:'空等'},
+        {a:1, b:4, type:'calc', label:'算第 k 块'},
+        {a:4, b:5, type:'idle', label:'空等'},
+        {a:5, b:8, type:'calc', label:'算第 k+1 块'} ] }
+  ];
+  axes(total, rows, p, {});
+  legend(400);
+  txt('总时间 = 2 × (1 搬运 + 3 计算) = 8 个单位；其中 2 个单位纯粹在等', 40, 448, {size:13, color:RD});
+  txt('显存回合一次几十上百个周期，这段时间 SM 里的乘加单元是闲的 —— 这就是 26.18 ms 里那 8.6 ms 的来源',
+      40, 474, {size:11.5, color:T2});
+}
+
+/* ============ 幕 2 ============ */
+function s2(p){
+  txt('② 双缓冲：搬下一块的同时，算这一块', 40, 56, {size:20, weight:'600'});
+  txt('同一时刻，搬运和计算各占一半资源，互不打扰 —— 总时间只取两者里慢的那个', 40, 88, {size:12.5, color:T2});
+
+  var total = 6;                 /* 2 步 × 3 计算，搬运被藏住 */
+  var rows = [
+    { name:'搬数据', y:196, h:34, segs:[
+        {a:0, b:3, type:'busy', label:'load k+1'},
+        {a:3, b:6, type:'busy', label:'load k+2'} ] },
+    { name:'算乘加', y:250, h:34, segs:[
+        {a:0, b:3, type:'calc', label:'算第 k 块'},
+        {a:3, b:6, type:'calc', label:'算第 k+1 块'} ] }
+  ];
+  axes(total, rows, p, {});
+  legend(400);
+  txt('总时间 = 2 × max(1 搬运, 3 计算) = 6 个单位 → 8/6 ≈ 1.33 倍', 40, 448, {size:13, color:GR});
+  txt('前提：搬运比计算快。如果一次搬运比一次计算还久，藏不住 —— 那就该减搬运量（更大的块、更高复用）',
+      40, 474, {size:11.5, color:T2});
+}
+
+/* ============ 幕 3 ============ */
+function s3(p){
+  txt('③ 为什么不直接用两块共享内存轮流写', 40, 56, {size:20, weight:'600'});
+  txt('可以，但有两个代价；更常见的做法是先用寄存器接住，再一次性写进共享内存', 40, 88, {size:12.5, color:T2});
+
+  var total = 6;
+  var rows = [
+    { name:'LDG 发出', y:186, h:30, segs:[
+        {a:0, b:0.7, type:'other', label:'发请求'},
+        {a:3, b:3.7, type:'other', label:'发请求'} ] },
+    { name:'数据在路上', y:228, h:26, segs:[
+        {a:0.7, b:2.4, type:'idle', label:'等显存回'},
+        {a:3.7, b:5.4, type:'idle', label:'等显存回'} ] },
+    { name:'算乘加', y:266, h:30, segs:[
+        {a:0, b:3, type:'calc', label:'算第 k 块'},
+        {a:3, b:6, type:'calc', label:'算第 k+1 块'} ] },
+    { name:'写 smem', y:308, h:26, segs:[
+        {a:2.4, b:2.7, type:'busy', label:'STS'},
+        {a:5.4, b:5.7, type:'busy', label:'STS'} ] }
+  ];
+  axes(total, rows, p, {});
+  txt('做法：先发 LDG 把「下一块」抓进寄存器 → 继续算「这一块」 → 算完把寄存器 STS 进共享内存 → sync',
+      40, 372, {size:12.5, color:T1});
+  txt('用两倍 smem（ping-pong）也行，代价是共享内存翻倍、每个 SM 能装的 block 变少；寄存器预取不占 smem，',
+      40, 396, {size:11.5, color:T2});
+  txt('代价是每个线程要多背 8~16 个寄存器 —— 占用率会掉，得算总账', 40, 418, {size:11.5, color:T2});
+  legend(452);
+}
+
+/* ============ 幕 4：沙盘 ============ */
+var ratio = 0.33;
+function s4(p){
+  txt('④ 沙盘：拖「等/算」比例，看双缓冲值不值', 40, 56, {size:20, weight:'600'});
+  txt('加速比 = (1+r) / max(1, r)　（r = 一次搬运 ÷ 一次计算）', 40, 88, {size:12.5, color:T2});
+
+  var compute = 3, load = 3 * ratio;
+  var one = load;                         /* 单缓冲一步 = load + compute */
+  var totalOne = (load + compute) * 2;
+  var totalTwo = Math.max(load, compute) * 2;
+
+  /* 上：单缓冲 */
+  txt('单缓冲  一步 = ' + (load).toFixed(2) + ' + 3.00 = ' + (load+3).toFixed(2), 40, 140, {size:12.5, color:RD});
+  var r1 = [
+    { name:'搬', y:160, h:24, segs:[ {a:0,b:load,type:'busy'},
+        {a:load,b:load+compute,type:'idle'}, {a:load+compute,b:totalOne,type:'busy'} ] },
+    { name:'算', y:192, h:24, segs:[ {a:0,b:load,type:'idle'},
+        {a:load,b:load+compute,type:'calc'}, {a:load+compute,b:totalOne,type:'idle'} ] }
+  ];
+  axes2(r1, totalOne, p);
+
+  /* 下：双缓冲 */
+  var y0 = 250;
+  txt('双缓冲  一步 = max(' + (load).toFixed(2) + ', 3.00) = ' + Math.max(load,compute).toFixed(2), 40, y0 - 18, {size:12.5, color:GR});
+  var r2 = [
+    { name:'搬', y:y0, h:24, segs:[ {a:0,b:load,type:'busy'}, {a:Math.max(load,compute),b:Math.max(load,compute)+load,type:'busy'} ] },
+    { name:'算', y:y0+32, h:24, segs:[ {a:0,b:compute,type:'calc'}, {a:Math.max(load,compute),b:Math.max(load,compute)+compute,type:'calc'} ] }
+  ];
+  axes2(r2, totalOne, p);
+
+  var speed = totalOne / totalTwo;
+  var gain = (1 - totalTwo/totalOne) * 100;
+  /* 把两条时间轴画在同一把尺上，才看得出省了多少 */
+  var xs = X(totalTwo, totalOne);
+  line(xs, 240, xs, 342, GR, 1.2, [4,4]);
+  txt('省 ' + gain.toFixed(0) + '%', xs - 6, 336, {size:11, color:GR, align:'right'});
+  txt('加速比 ' + speed.toFixed(2) + '×　省掉 ' + gain.toFixed(0) + '% 的时间', 40, 380, {size:16, color: speed > 1.15 ? GR : YL, weight:'600'});
+  if (ratio > 0.98) txt('等得和算一样长：双缓冲能砍掉一半 —— 这是最值的情况', 40, 408, {size:12.5, color:GR});
+  else if (ratio < 0.12) txt('等得很少：几乎白做，还不如去治带宽/指令 —— 先量，再决定治哪根', 40, 408, {size:12.5, color:YL});
+  else txt('中等收益：把 26.18 ms 往下压一点，但压不到算力地板 17.6 ms 以下', 40, 408, {size:12.5, color:T2});
+  txt('记住：双缓冲只治「等」，治不了「带宽不够」和「指令太多」', 40, 440, {size:12, color:T3});
+}
+
+/* 幕 4 专用的小时间轴（自动缩放） */
+function axes2(rows, total, p){
+  line(AX0, 130, AX0 + AXW, 130, LINE, 1);
+  var now = total * clamp(p * 1.15, 0, 1);
+  for (var i = 0; i < rows.length; i++){
+    var r = rows[i];
+    txt(r.name, AX0 - 12, r.y + r.h/2, {size:11.5, color:T2, align:'right'});
+    box(AX0, r.y, AXW, r.h, {fill:'rgba(255,255,255,.02)', stroke:LINE, r:3});
+    for (var s = 0; s < r.segs.length; s++){
+      var g = r.segs[s];
+      if (g.a >= now) continue;
+      var x1 = X(g.a, total), x2 = X(Math.min(g.b, now), total);
+      var c = g.type === 'busy' ? 'rgba(53,214,230,.22)' : (g.type === 'calc' ? 'rgba(72,213,151,.20)' : 'rgba(36,50,64,.75)');
+      var st = g.type === 'busy' ? CY : (g.type === 'calc' ? GR : '#243240');
+      box(x1, r.y, x2 - x1, r.h, {fill:c, stroke:st, r:3});
+    }
+  }
+}
+
+
+/* ---------- 幕 5：三版实测 ---------- */
+function s5(p){
+  txt('⑤ 实测：26.56 → 19.04 ms，离地板只差 1.4 ms', 40, 56, {size:20, weight:'600'});
+  txt('N=4096，同一个 binary 里跑三个版本，6 次取最快；括号是 TFLOP/s', 40, 88, {size:12.5, color:T2});
+
+  var arr = [
+    {n:'reg8 单缓冲', v:26.56, s:'5.18', r:'1.00×', c:'#ff6b6b'},
+    {n:'+ 预取', v:19.04, s:'7.22', r:'1.39×', c:GR},
+    {n:'+ launch_bounds(256,2)', v:22.58, s:'6.09', r:'1.18×', c:YL}
+  ];
+  var base = 460, scale = 8.4, bwd = 150, gp = 60;
+  var x0 = (W_ - (arr.length*bwd + (arr.length-1)*gp)) / 2;
+
+  var yfloor = base - 17.6 * scale;
+  line(90, yfloor, 910, yfloor, '#6b7a86', 1.2, [5,4]);
+  txt('算力地板 17.6 ms', 908, yfloor - 11, {size:10.5, color:'#6b7a86', align:'right'});
+
+  for (var i = 0; i < arr.length; i++){
+    var k = clamp(p*3.4 - i, 0, 1);
+    if (k <= 0) continue;
+    var h = arr[i].v * scale;
+    var x = x0 + i*(bwd+gp);
+    box(x, base - h*k, bwd, h*k, {fill:'rgba(255,255,255,.05)', stroke:arr[i].c, lw:1.5, r:6});
+    txt(arr[i].v.toFixed(2) + ' ms', x + bwd/2, base - h + 24, {size:14, color:'#dbe9f2', align:'center', weight:'600'});
+    txt(arr[i].s + ' TFLOP/s', x + bwd/2, base - h + 46, {size:10.5, color:T2, align:'center'});
+    txt(arr[i].n, x + bwd/2, base + 22, {size:12, color:T1, align:'center'});
+    txt(arr[i].r, x + bwd/2, base + 42, {size:11, color:arr[i].c, align:'center'});
+  }
+
+  if (p > 0.8){
+    txt('第三根说明一件事：占用率 16.7% → 33%，但 spill 80 B 到显存，补不上 —— 占用率是手段，不是目标', 60, 132, {size:12.5, color:YL});
+  }
+}
+
+/* ============ 主循环 ============ */
+var scenes = [
+  { dur: 8, nt: '现在这版 kernel 在等', np: 'reg8 每个 k 步的流程是：把下一片 k 数据从显存搬进共享内存 → __syncthreads() → 用共享内存算 8×8 个输出 → 再 sync。搬的这段时间里，乘加单元是闲的。26.18 ms 里约 8.6 ms 花在这种等待上（26.18 − 17.6 算力地板）。这跟第 12 章"延迟要靠 warp 藏"是同一件事，只是这里的等价对象是"一整块 k"而不是一条 load。' },
+  { dur: 7, nt: '双缓冲：搬和算同时进行', np: '把「搬下一块」和「算这一块」放到同一段时间里：算第 k 块的时候，第 k+1 块正在路上。于是每一步只花 max(搬运, 计算)，而不是两者相加。reg8 的搬运离计算还有余量，理论上能扣掉大部分 8.6 ms。前提是搬运真的比计算快 —— 若搬运比计算还久，藏不住，那就该先减搬运量。' },
+  { dur: 7, nt: '为什么要靠寄存器预取', np: '最直觉的做法是开两块共享内存轮流写（ping-pong），代价是 smem 翻倍，每个 SM 能同时装的 block 变少（reg8 现在只装得下 2~3 个）。更常见的做法：先发 LDG 把下一块抓进寄存器（这一步不阻塞），继续算当前块，算完再把寄存器 STS 进共享内存、sync。这样不占额外 smem，代价是每线程多背 8~16 个寄存器 —— 占用率会掉，必须算总账。' },
+  { dur: 5, nt: '沙盘：什么时候双缓冲不值', np: '拖动「等/算」比例：加速比 = (1+r)/max(1,r)。r≈1（等得和算一样长）时能砍一半，最值；r 很小（算得慢、等得少）时几乎没有收益，这时该去治带宽或指令，别在双缓冲上白花寄存器。' },
+  { dur: 7, nt: '实测：26.56 → 19.04 ms，1.39 倍', np: '同一个 binary 里跑三个版本：reg8 单缓冲 26.56 ms（5.18 TFLOP/s）；加寄存器预取 19.04 ms（7.22 TFLOP/s，1.39 倍）；再强行 __launch_bounds__(256,2) 把寄存器压到 128 想装 2 个 block，结果溢出 80 B 到 local memory，反而退到 22.58 ms。三个数各对应一句话：预取把等的时间基本吃干净（离 17.6 ms 地板只差 1.4 ms）；reg8 其实每线程 168 个寄存器、一个 SM 只装 1 个 block（8 warp，占用率 16.7%），所以没有别的 warp 帮忙、预取收益才这么大；而占用率翻倍不是目标，溢出比多 4 个 warp 更伤。' }
+];
+
+var idx = 0, t = 0, playing = true, last = 0;
+function drawScene(i, p){
+  ctx.clearRect(0, 0, W_, H);
+  if (i === 0) s1(p);
+  else if (i === 1) s2(p);
+  else if (i === 2) s3(p);
+  else if (i === 3) s4(p);
+  else s5(p);
+}
+function render(){
+  var sc = scenes[idx];
+  drawScene(idx, clamp(t/sc.dur, 0, 1));
+  document.getElementById('prog').style.width = (clamp(t/sc.dur,0,1)*100) + '%';
+  document.getElementById('cnt').textContent = (idx+1) + ' / ' + scenes.length;
+  for (var i = 0; i < scenes.length; i++)
+    document.getElementById('b'+i).className = (i === idx) ? 'on' : '';
+  document.getElementById('ctrl').style.display = (idx === 3) ? 'block' : 'none';
+}
+function go(i, freeze){
+  idx = clamp(i, 0, scenes.length-1);
+  t = freeze ? scenes[idx].dur : 0;
+  playing = !freeze;
+  document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+  document.getElementById('nt').textContent = scenes[idx].nt;
+  document.getElementById('np').textContent = scenes[idx].np;
+  render();
+}
+window.go = go;
+function loop(ts){
+  if (!last) last = ts;
+  var dt = (ts - last)/1000; last = ts;
+  if (playing){
+    t = Math.min(scenes[idx].dur, t + dt);
+    if (t >= scenes[idx].dur) playing = false;
+    document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+for (var bi = 0; bi < 5; bi++){
+  (function(k){ document.getElementById('b'+k).onclick = function(){ go(k, false); }; })(bi);
+}
+document.getElementById('prev').onclick = function(){ go(Math.max(0, idx-1), false); };
+document.getElementById('next').onclick = function(){ go(Math.min(scenes.length-1, idx+1), false); };
+document.getElementById('play').onclick = function(){
+  if (playing) playing = false;
+  else { if (t >= scenes[idx].dur) t = 0; playing = true; }
+  document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+};
+var sR = document.getElementById('sR'), vR = document.getElementById('vR');
+sR.oninput = function(){
+  ratio = parseInt(sR.value, 10) / 100;
+  vR.textContent = ratio.toFixed(2);
+  render();
+};
+window.addEventListener('keydown', function(e){
+  if (e.code === 'Space'){ e.preventDefault(); go(Math.min(scenes.length-1, idx+1), false); }
+  if (e.key === 'ArrowRight'){ go(Math.min(scenes.length-1, idx+1), false); }
+  if (e.key === 'ArrowLeft'){ go(Math.max(0, idx-1), false); }
+});
+window.addEventListener('resize', function(){ fit(); render(); });
+go(0, false);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
