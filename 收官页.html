@@ -138,6 +138,35 @@
     </div>
   </section>
 
+  <section>
+    <h2>6 · 你在这里，以及后面的路</h2>
+    <p><b style="color:var(--c)">当前位置：第 23 章已收口</b>（GEMM 从 159.56 ms 做到 5.25 ms，cuBLAS 的 88%，MMA 地板的 71%）。下面三条不是教科书目录，是被这份数据排出来的顺序。</p>
+    <div class="map" style="grid-template-columns:1fr 1fr 1fr">
+      <div class="col">
+        <h3 style="color:var(--b)">A · 把 GEMM 做透（3 章）</h3>
+        <div class="row"><i>24</i><b>256×128 + 异或</b><span>抄 cuBLAS 配方，目标 5.2 以下</span></div>
+        <div class="row"><i>25</i><b>形状与尾部</b><span>8192 / 非方 / 非 16 倍数</span></div>
+        <div class="row"><i>26</i><b>稀疏与 TMA</b><span>2:4 稀疏翻倍；TMA 本机 8.9 用不了</span></div>
+        <div class="row" style="padding-top:8px"><i></i><span>适合：拿"性能优化"当简历主线、打竞赛</span></div>
+      </div>
+      <div class="col">
+        <h3 style="color:var(--a)">B · 离开 GEMM，去通用 kernel（4 章）</h3>
+        <div class="row"><i>27</i><b>reduce / scan</b><span>warp shuffle、两遍法</span></div>
+        <div class="row"><i>28</i><b>softmax / norm</b><span>访存密集型，带宽墙重演</span></div>
+        <div class="row"><i>29</i><b>attention / flash</b><span>块内计算代替中间矩阵落显存</span></div>
+        <div class="row"><i>30</i><b>卷积</b><span>im2col 与直接法的算术强度差</span></div>
+        <div class="row" style="padding-top:8px"><i></i><span>适合：想做推理/训练工程、算子岗</span></div>
+      </div>
+      <div class="col">
+        <h3 style="color:#b98bff">C · 换成"读指标"的姿势（2 章）</h3>
+        <div class="row"><i>31</i><b>Nsight Compute</b><span>看 DRAM/L2/issue/occupancy 四条曲线</span></div>
+        <div class="row"><i>32</i><b>profile 驱动优化</b><span>照报告改，不靠猜</span></div>
+        <div class="row" style="padding-top:8px"><i></i><span>适合：接手别人的 kernel，先诊断再动手</span></div>
+      </div>
+    </div>
+    <p class="hint">每章节奏不变：先算理论值 → 你预测 → 实测 → 对账差在哪 → 一个动画。A 约 3 天，B 约 4 天，C 约 2 天。</p>
+  </section>
+
   <p class="hint">下一步（如果还要往前走）：把 256×128 分块 + swizzle 那套实现一遍，目标 6.35 → 5.2 以下；再试 sparse tensor core（2:4）与 8192 尺寸。不做也行 —— 这一段的账已经结清：30.4×、88% cuBLAS、0.00000 校验。</p>
 </div>
 
