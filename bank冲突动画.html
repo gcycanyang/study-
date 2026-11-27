@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Bank 冲突动画 · 32 个抽屉怎么被挤爆</title>
+<style>
+  :root{ --bg:#080c10; --panel:#0f151b; --line:#1d2833; --t1:#e6edf3; --t2:#8b9aa7; --cy:#35d6e6; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--t1);
+        font-family:-apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  .wrap{ max-width:1080px; margin:0 auto; padding:18px 20px 40px; }
+  .hdr{ display:flex; align-items:baseline; gap:12px; margin-bottom:10px; }
+  .hdr h1{ font-size:17px; margin:0; font-weight:600; }
+  .hdr span{ font-size:12px; color:var(--t2); }
+  .tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+  .tabs button{ background:var(--panel); color:var(--t2); border:1px solid var(--line);
+        border-radius:7px; padding:5px 11px; font-size:12px; cursor:pointer; }
+  .tabs button.on{ color:#04141a; background:var(--cy); border-color:var(--cy); font-weight:600; }
+  .stage{ position:relative; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#0a1015; }
+  canvas{ display:block; width:100%; height:auto; }
+  .bar{ display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar button{ width:34px; height:26px; border-radius:6px; background:var(--panel);
+        color:var(--t2); border:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .bar .prog{ flex:1; height:5px; background:#16202a; border-radius:3px; overflow:hidden; }
+  .bar .prog i{ display:block; height:100%; background:var(--cy); width:0; }
+  .bar em{ font-style:normal; font-size:12px; color:var(--t2); }
+  .ctrl{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:12px 16px; display:none; }
+  .ctrl .row{ display:flex; align-items:center; gap:12px; margin:8px 0; }
+  .ctrl .row label{ width:170px; font-size:13px; color:var(--t2); }
+  .ctrl .row input[type=range]{ flex:1; accent-color:var(--cy); }
+  .ctrl .row b{ width:110px; text-align:right; font-size:13px; color:var(--cy); font-variant-numeric:tabular-nums; }
+  .notes{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:14px 18px; font-size:13.5px; line-height:1.85; color:var(--t2); }
+  .notes h3{ margin:0 0 6px; font-size:13px; color:var(--cy); font-weight:600; }
+  .notes p{ margin:0; }
+  .hint{ margin-top:8px; font-size:11.5px; color:#5d6b77; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><h1>共享内存的 32 个抽屉：什么情况下排队、怎么错开</h1><span>RTX 4060 Laptop · 32 bank × 4 B = 128 B / 周期</span></div>
+
+  <div class="tabs">
+    <button id="b0" class="on">1. 32 个抽屉</button>
+    <button id="b1">2. 连续读（1 周期）</button>
+    <button id="b2">3. 同列跨 32 行（32 周期）</button>
+    <button id="b3">4. 加宽 W 会怎样</button>
+    <button id="b4">5. 沙盘：拖 W</button>
+    <button id="b5">6. 实测：1.3× 不是 32×</button>
+  </div>
+
+  <div class="stage"><canvas id="cv"></canvas></div>
+
+  <div class="bar">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="prog"><i id="prog"></i></div>
+    <em id="cnt">1 / 5</em>
+  </div>
+
+  <div class="ctrl" id="ctrl">
+    <div class="row">
+      <label>二维数组的宽度 W（字）</label>
+      <input id="sW" type="range" min="128" max="160" step="1" value="128">
+      <b id="vW">128</b>
+    </div>
+    <div class="hint">滑到 129（互质）冲突直接消失；滑到 132（PAD=4）只降到 4 路；滑到 160（W%32=0）等于没加。</div>
+  </div>
+
+  <div class="notes">
+    <h3 id="nt">共享内存不是一个口袋，是 32 个并列的抽屉</h3>
+    <p id="np">加载中…</p>
+  </div>
+  <div class="hint">空格 = 下一幕　◀ ▶ 切幕　第 5 幕可拖滑杆</div>
+</div>
+
+<script>
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var W_ = 1000, H = 540;
+function fit(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = W_ * dpr; cv.height = H * dpr;
+  cv.style.aspectRatio = W_ + '/' + H;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+var T1='#e6edf3', T2='#8b9aa7', T3='#5d6b77', CY='#35d6e6', RD='#ff6b6b',
+    GR='#48d597', BL='#4a9eff', YL='#e8c46a', LINE='#1d2833';
+function txt(s,x,y,o){
+  o = o||{};
+  ctx.font = (o.weight||'400') + ' ' + (o.size||13) + 'px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = o.color||T1; ctx.textAlign = o.align||'left'; ctx.textBaseline = o.base||'middle';
+  ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,o){
+  o = o||{}; var r = o.r===undefined?4:o.r;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+  if(o.fill){ ctx.fillStyle=o.fill; ctx.fill(); }
+  if(o.stroke){ ctx.strokeStyle=o.stroke; ctx.lineWidth=o.lw||1; ctx.stroke(); }
+}
+function line(x1,y1,x2,y2,c,w,dash){
+  ctx.beginPath(); ctx.setLineDash(dash||[]); ctx.strokeStyle=c; ctx.lineWidth=w||1;
+  ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); ctx.setLineDash([]);
+}
+var clamp = function(v,a,b){ return Math.min(b, Math.max(a, v)); };
+function gcd(a,b){ while(b){ var t=a%b; a=b; b=t; } return a; }
+
+/* bank 网格几何 */
+var GW = 26, GX0 = 84, GY = 200, GH = 90;
+function bankX(i){ return GX0 + i*GW; }
+
+/* 画 32 个抽屉（含每格内的小球计数） */
+function drawBanks(hits, p, opts){
+  opts = opts||{};
+  for (var i = 0; i < 32; i++){
+    var n = hits[i] || 0;
+    var hot = n > 1;
+    box(bankX(i)+1, GY, GW-2, GH, {
+      fill: hot ? 'rgba(255,107,107,' + (0.10 + Math.min(n,6)*0.06) + ')' : 'rgba(53,214,230,.06)',
+      stroke: hot ? RD : LINE, lw: hot ? 1.3 : 1, r: (i%2 ? 3 : 6)
+    });
+    if (i % 8 === 0 || i === 31){
+      txt(String(i), bankX(i) + GW/2, GY + GH + 14, {size:9, color:T3, align:'center'});
+    }
+    if (hot){
+      txt(n + '×', bankX(i) + GW/2, GY - 10, {size:11, color:RD, align:'center', weight:'600'});
+    }
+  }
+  txt('bank 编号 0', GX0 - 6, GY + GH + 14, {size:9, color:T3, align:'center'});
+  txt('31', GX0 + 32*GW - 4, GY + GH + 14, {size:9, color:T3, align:'center'});
+}
+
+/* 画 32 个线程的小球，pidx 控制飞行进度 */
+function drawBalls(targets, n, p, cyl){
+  var key = 0;
+  for (var t = 0; t < n; t++){
+    var k = clamp(p*1.6 - t*0.02, 0, 1);
+    if (k <= 0) continue;
+    var bx = targets[t], y0 = 470, y1 = GY + GH - 16;
+    var y = y0 + (y1 - y0) * k;
+    /* 同格内的竖直错位 */
+    var stack = 0;
+    for (var q = 0; q < t; q++) if (targets[q] === bx) stack++;
+    if (stack >= 4) continue;   /* 同格只画前 4 个，剩下用计数标出 */
+    var yy = y - stack*12;
+    var hue = 200 + (t % 6) * 14;
+    ctx.beginPath(); ctx.arc(bankX(bx) + GW/2, yy, 5.2, 0, Math.PI*2);
+    ctx.fillStyle = 'hsla(' + hue + ',85%,62%,' + (0.55 + 0.45*k) + ')'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1; ctx.stroke();
+  }
+}
+
+function title(t, sub){
+  txt(t, 40, 56, {size:20, weight:'600'});
+  txt(sub, 40, 88, {size:12.5, color:T2});
+}
+
+/* ============ 幕 1 ============ */
+function s1(p){
+  title('① 共享内存不是一个口袋，是 32 个并列的抽屉',
+        '每个 bank 4 字节宽；一个 warp 的 32 个线程，一个周期最多取 32 个数（128 B）');
+  var hits = [];
+  for (var i = 0; i < 32; i++) hits[i] = 0;
+  drawBanks(hits, p, {});
+  txt('32 个 bank', 500, 170, {size:13, color:CY, align:'center'});
+  txt('地址 → 抽屉：bank = (字节地址 ÷ 4) % 32', 500, 320, {size:14, color:T1, align:'center'});
+  txt('只要 32 个线程落进 32 个不同的抽屉，1 个周期就取完', 500, 350, {size:12.5, color:T2, align:'center'});
+  if (p > 0.5){
+    txt('落进同一个抽屉 → 硬件只能一个一个来，这叫 bank conflict', 500, 386, {size:12.5, color:RD, align:'center'});
+  }
+  if (p > 0.8){
+    txt('注意：这个"抽屉"跟 L1 的 Cache Line 是两套账，别混。它只看"同一周期里有没有两个线程抢同一格"', 500, 424, {size:11.5, color:T3, align:'center'});
+  }
+}
+
+/* ============ 幕 2：连续 ============ */
+function s2(p){
+  title('② 连续读 smem[tid]：32 个线程落 32 个抽屉，1 个周期',
+        '这是共享内存最好的情况 —— 也是你写代码时的默认状态');
+  var hits = [], tgt = [];
+  for (var i = 0; i < 32; i++) hits[i] = 0;
+  for (var t = 0; t < 32; t++){ tgt[t] = t; hits[t]++; }
+  drawBanks(hits, p, {});
+  drawBalls(tgt, 32, p, 1);
+  txt('周期数 = 1（每格只有 1 个球）', 500, 130, {size:14, color:GR, align:'center', weight:'600'});
+  if (p > 0.85){
+    txt('地址 = tid × 4 字节 → bank = tid % 32 = 0..31，正好铺满一圈', 500, 470, {size:12, color:T2, align:'center'});
+  }
+}
+
+/* ============ 幕 3：32 路冲突 ============ */
+function s3(p){
+  title('③ 读同一列的不同行（W=128 时）：32 个球全挤进 0 号抽屉',
+        '二维数组 smem[r][c] 的地址 = r × W + c；W 是 32 的倍数时，行与行的 bank 完全相同');
+  var hits = [], tgt = [];
+  for (var i = 0; i < 32; i++) hits[i] = 0;
+  for (var t = 0; t < 32; t++){ tgt[t] = 0; hits[0]++; }
+  drawBanks(hits, p, {});
+  drawBalls(tgt, 32, p, 1);
+  txt('周期数 = 32（32-way conflict）', 500, 130, {size:14, color:RD, align:'center', weight:'600'});
+  if (p > 0.75){
+    txt('W=128 → (r×128) % 32 恒为 0：32 个线程抢 1 个抽屉，共享内存白快 32 倍', 500, 452, {size:12.5, color:RD, align:'center'});
+  }
+  if (p > 0.9){
+    txt('转置、reg4/reg8 的 B 面板，踩的都是这个坑', 500, 478, {size:11.5, color:T3, align:'center'});
+  }
+}
+
+/* ============ 幕 4：加宽 W ============ */
+function s4(p){
+  var W = 132;
+  var g = gcd(W, 32);          /* 4 */
+  var cyc = 32 / g;            /* 8 */
+  title('④ 把宽度从 128 改成 132（PAD=4）：32 路降到 4 路，还没降干净',
+        '行距 W 与 32 的最大公约数决定"分成几堆"：堆数 = W % 32 的循环长度');
+  var hits = [], tgt = [];
+  for (var i = 0; i < 32; i++) hits[i] = 0;
+  for (var t = 0; t < 32; t++){
+    var b = (t * W) % 32;
+    tgt[t] = b; hits[b]++;
+  }
+  drawBanks(hits, p, {});
+  drawBalls(tgt, 32, p, 1);
+  txt('周期数 = ' + cyc + '（4-way）：只错开到 ' + (32/g) + ' 个抽屉，每格还是 4 个球', 500, 130, {size:14, color:YL, align:'center', weight:'600'});
+  if (p > 0.8){
+    txt('132 % 32 = 4 → 每行往右挪 4 格，转 8 行回 0：8 个抽屉各站 4 个人', 500, 448, {size:12.5, color:T2, align:'center'});
+    txt('要彻底干净，得让 W % 32 = 1（比如 129）：32 行正好铺满 32 个抽屉', 500, 474, {size:12.5, color:GR, align:'center'});
+  }
+}
+
+/* ============ 幕 5：沙盘 ============ */
+var Wval = 128;
+function s5(p){
+  title('⑤ 沙盘：拖宽度 W，看它把球摊成几堆',
+        '周期数 = gcd(W,32)；只用到 32/g 个抽屉，每个站 g 个人');
+  var g = gcd(Wval, 32), cyc = g;
+  var hits = [], tgt = [];
+  for (var i = 0; i < 32; i++) hits[i] = 0;
+  for (var t = 0; t < 32; t++){
+    var b = (t * Wval) % 32;
+    tgt[t] = b; hits[b]++;
+  }
+  drawBanks(hits, p, {});
+  drawBalls(tgt, 32, p, 1);
+
+  var col = cyc === 1 ? GR : (cyc <= 8 ? YL : RD);
+  txt('W = ' + Wval + '　→　' + cyc + ' 个周期（' + (cyc === 1 ? '无冲突' : cyc + '-way') + '）', 500, 128, {size:17, color:col, align:'center', weight:'600'});
+  txt('W % 32 = ' + (Wval % 32) + '　　gcd(W,32) = ' + g + '　　每格最多 ' + cyc + ' 个球', 500, 155, {size:12, color:T2, align:'center'});
+
+  var msg;
+  if (Wval % 32 === 0) msg = 'W%32=0：等于没加 padding，还是 32 路 —— 加宽必须让行距"转不整圈"';
+  else if (g === 1) msg = 'W 与 32 互质 → 无冲突（32 行正好铺满 32 个抽屉）；但每行错位量不同，对齐情况也不同';
+  else if (g === 4) msg = 'gcd=4 → 只用到 8 个抽屉、每格 4 个球：这就是 reg8 里 PAD=4 的效果，4 路，不算干净';
+  else msg = 'gcd(W,32) = ' + g + ' → 只用到 ' + (32/g) + ' 个抽屉，每格站 ' + g + ' 个 → ' + cyc + ' 个周期';
+  txt(msg, 60, 500, {size:12.5, color:'#9fb0bd'});
+}
+
+
+/* ---------- 幕 6：转置实测 ---------- */
+function s6(p){
+  title('⑥ 实测：转置 W=33 只快 1.30 倍，不是 32 倍',
+        'N=4096 转置，float，读 64 MB + 写 64 MB；数字是 6 次里最快的一次');
+  var arr = [
+    {n:'naive',   v:1.51, g:'88.9 GB/s',  r:'1.00×', c:'#ff6b6b'},
+    {n:'W=32',    v:0.83, g:'161.4 GB/s', r:'1.82×', c:YL},
+    {n:'W=33',    v:0.64, g:'209.0 GB/s', r:'2.35×', c:GR},
+    {n:'W=36',    v:0.65, g:'207.7 GB/s', r:'2.34×', c:BL}
+  ];
+  var base = 460, scale = 190, bwd = 132, gap2 = 52;
+  var x0 = (W_ - (arr.length*bwd + (arr.length-1)*gap2)) / 2;
+
+  /* 全局带宽地板 */
+  var yfloor = base - 0.54 * scale;
+  line(90, yfloor, 910, yfloor, '#6b7a86', 1.2, [5,4]);
+  txt('带宽地板 0.54 ms', 918, yfloor - 11, {size:10.5, color:'#6b7a86', align:'right'});
+
+  for (var i = 0; i < arr.length; i++){
+    var k = clamp(p*4.2 - i, 0, 1);
+    if (k <= 0) continue;
+    var h = arr[i].v * scale;
+    var x = x0 + i*(bwd+gap2);
+    box(x, base - h*k, bwd, h*k, {fill:'rgba(255,255,255,.05)', stroke:arr[i].c, lw:1.5, r:6});
+    txt(arr[i].v.toFixed(2) + ' ms', x + bwd/2, base - h + 22, {size:13, color:'#dbe9f2', align:'center', weight:'600'});
+    txt(arr[i].n, x + bwd/2, base + 22, {size:12.5, color:T1, align:'center'});
+    txt(arr[i].g, x + bwd/2, base + 42, {size:10.5, color:T2, align:'center'});
+    txt(arr[i].r, x + bwd/2, base + 62, {size:11, color:arr[i].c, align:'center'});
+  }
+
+  if (p > 0.75){
+    txt('32 路冲突 = 32 周期 / 一条 warp 指令；这条指令服务 32 个元素 → 每元素只摊 1 个周期', 60, 118, {size:12.5, color:YL});
+    txt('所以它把 0.64 拖到 0.83（1.3×），剩下的时间被带宽墙占着 —— 冲突是否致命，看旁边站着谁', 60, 140, {size:12.5, color:T2});
+  }
+}
+
+/* ============ 主循环 ============ */
+var scenes = [
+  { dur: 6, nt: '共享内存是 32 个并列的抽屉', np: '一个 SM 的共享内存被切成 32 个 bank，每个 4 字节宽。一个 warp 里 32 个线程在同一周期要数据，硬件会先看"这 32 个地址分别落进哪个抽屉"：32 个不同抽屉 → 一口气取完（128 B/周期）；有 2 个线程落进同一抽屉 → 只能排队，排队长度就是冲突倍数。所以共享内存也一样遵守"连续最好"的老规矩，只不过单位从 Cache Line 换成了 4 字节抽屉。' },
+  { dur: 6, nt: '连续读：教科书情况', np: 'smem[tid]：32 个线程地址分别是 0、4、8……124 字节，bank = 地址÷4 % 32 = 0..31，正好铺满一圈，1 个周期。你写共享内存代码时默认就该是这个形态 —— 让 tid 直接对应连续的字。' },
+  { dur: 6, nt: '同列跨行：32 路冲突', np: '二维数组按行存：地址 = r × W + c。当 W 是 32 的倍数（比如 128），r 每变 1 行地址就跳 128 字 = 4 圈整，bank 一点没变。于是"一个 warp 读同一列 32 行"这种操作（转置、寄存器块的 B 面板读法）全部落进 0 号抽屉，32 个线程串行 32 个周期 —— 共享内存的 128 B/周期只用到 4 B。' },
+  { dur: 7, nt: '加宽 W：PAD 的本质是改 gcd', np: '把宽度从 128 改成 132（PAD=4），行与行错开 4 个抽屉，但 gcd(132,32)=4，只用上 8 个抽屉、每格站 4 个人，所以还是 4-way。真正的规律是：冲突倍数 = gcd(W,32)，用到的抽屉数 = 32 ÷ gcd(W,32)。W 与 32 互质（129、131……）才是 1 路；W=160 干脆又回到 32 路。reg8 里用的 PAD=4 是个折中（保住 float4 对齐），不是最优。' },
+  { dur: 5, nt: '沙盘：拖 W', np: '拖动宽度看球怎么摊开：128 → 全挤 0 号（32 路）；129 → 完美（1 路）；132 → 4 路；136 → 8 路；160 → 又回到 32 路。挑宽度前先算 gcd(你的行宽, 32)，或者干脆把"读列"改写成"读行 + 转置存"。' },
+  { dur: 7, nt: '实测：转置只快 1.3 倍，不是 32 倍', np: '把转置改成共享内存版，tile 32×32（W=32，同列 32 行全挤一个 bank）vs 32×33（W=33，错开一个字）：0.83 ms → 0.64 ms，只有 1.30 倍。不是公式错了，是账的单位错了 —— 32 路冲突惩罚的是"一条 warp 指令"（32 个周期），而这条指令一次服务 32 个元素，所以摊到每个元素只有 1 个周期；剩下的时间全被全局带宽（134 MB / 248 GB/s ≈ 0.54 ms 的地板）占着。纯共享内存的 kernel（bench 里那种）冲突能吃掉 10 倍，转置这种带宽受限的 kernel 只被拖 1.3 倍。' }
+];
+
+var idx = 0, t = 0, playing = true, last = 0;
+function drawScene(i, p){
+  ctx.clearRect(0, 0, W_, H);
+  if (i === 0) s1(p);
+  else if (i === 1) s2(p);
+  else if (i === 2) s3(p);
+  else if (i === 3) s4(p);
+  else if (i === 4) s5(p);
+  else s6(p);
+}
+function render(){
+  var sc = scenes[idx];
+  drawScene(idx, clamp(t/sc.dur, 0, 1));
+  document.getElementById('prog').style.width = (clamp(t/sc.dur,0,1)*100) + '%';
+  document.getElementById('cnt').textContent = (idx+1) + ' / ' + scenes.length;
+  for (var i = 0; i < scenes.length; i++)
+    document.getElementById('b'+i).className = (i === idx) ? 'on' : '';
+  document.getElementById('ctrl').style.display = (idx === 4) ? 'block' : 'none';
+}
+function go(i, freeze){
+  idx = clamp(i, 0, scenes.length-1);
+  t = freeze ? scenes[idx].dur : 0;
+  playing = !freeze;
+  document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+  document.getElementById('nt').textContent = scenes[idx].nt;
+  document.getElementById('np').textContent = scenes[idx].np;
+  render();
+}
+window.go = go;
+function loop(ts){
+  if (!last) last = ts;
+  var dt = (ts - last)/1000; last = ts;
+  if (playing){
+    t = Math.min(scenes[idx].dur, t + dt);
+    if (t >= scenes[idx].dur) playing = false;
+    document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+  }
+  render();
+  requestAnimationFrame(loop);
+}
+for (var bi = 0; bi < 6; bi++){
+  (function(k){ document.getElementById('b'+k).onclick = function(){ go(k, false); }; })(bi);
+}
+document.getElementById('prev').onclick = function(){ go(Math.max(0, idx-1), false); };
+document.getElementById('next').onclick = function(){ go(Math.min(scenes.length-1, idx+1), false); };
+document.getElementById('play').onclick = function(){
+  if (playing) playing = false;
+  else { if (t >= scenes[idx].dur) t = 0; playing = true; }
+  document.getElementById('play').textContent = playing ? '❚❚' : '▶';
+};
+var sW = document.getElementById('sW'), vW = document.getElementById('vW');
+sW.oninput = function(){
+  Wval = parseInt(sW.value, 10);
+  vW.textContent = Wval;
+  render();
+};
+window.addEventListener('keydown', function(e){
+  if (e.code === 'Space'){ e.preventDefault(); go(Math.min(scenes.length-1, idx+1), false); }
+  if (e.key === 'ArrowRight'){ go(Math.min(scenes.length-1, idx+1), false); }
+  if (e.key === 'ArrowLeft'){ go(Math.max(0, idx-1), false); }
+});
+window.addEventListener('resize', function(){ fit(); render(); });
+go(0, false);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+

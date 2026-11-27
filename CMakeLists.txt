@@ -38,3 +38,7 @@ add_executable(gpu_matmul gpu_matmul.cu)
 add_executable(gpu_matmul_unroll gpu_matmul_unroll.cu)
 add_executable(gpu_matmul_reg gpu_matmul_reg.cu)
 add_executable(gpu_matmul_reg8 gpu_matmul_reg8.cu)
+add_executable(gpu_bank gpu_bank.cu)
+add_executable(gpu_transpose_smem gpu_transpose_smem.cu)
+
+
