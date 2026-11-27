@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第23章 cuBLAS 对账 · 动画</title>
+<style>
+  :root{--bg:#0b1020;--panel:#131a2e;--line:#22304d;--fg:#e8eefc;--dim:#8ea0c2;
+        --a:#4ea8ff;--b:#f7c948;--c:#5ee0a0;--d:#ff7d7d;--e:#b98bff;}
+  *{box-sizing:border-box}
+  body{margin:0;color:var(--fg);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+       background:radial-gradient(1200px 700px at 15% 0%,#16203a 0%,var(--bg) 60%);}
+  .wrap{max-width:1240px;margin:0 auto;padding:20px 20px 32px}
+  header h1{font-size:20px;margin:0 0 4px}
+  header p{margin:0;color:var(--dim);font-size:13px;line-height:1.6}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 12px;position:sticky;top:0;z-index:5;
+        background:linear-gradient(180deg,rgba(11,16,32,.96),rgba(11,16,32,.75));padding:8px 0}
+  .tab{border:1px solid var(--line);background:#111827;color:var(--dim);padding:7px 14px;border-radius:999px;
+       font-size:13px;cursor:pointer;transition:.2s}
+  .tab.on{border-color:var(--a);color:#fff;background:#15325c;box-shadow:0 0 0 3px rgba(78,168,255,.15)}
+  .stage{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  canvas{display:block;width:100%;height:auto}
+  .cap{padding:12px 16px 16px;font-size:13.5px;line-height:1.75;color:var(--dim);min-height:76px;border-top:1px solid var(--line)}
+  .cap b{color:var(--fg)}
+  .ctrl{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;color:var(--dim)}
+  button.mini{background:#111827;border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:6px 12px;cursor:pointer;font-size:13px}
+  .hint{margin-left:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>第 23 章 · 对账：同一张卡、同一个 N，和 cuBLAS 打一场</h1>
+    <p>half 输入、float 累加，N 从 512 扫到 8192。小 N 我们打平甚至赢，大 N 落后 14%。这就是"到顶"和"还没到顶"的分界线。</p>
+  </header>
+  <div class="tabs" id="tabs"></div>
+  <div class="stage">
+    <canvas id="cv" width="1200" height="640"></canvas>
+    <div class="cap" id="cap"></div>
+  </div>
+  <div class="ctrl">
+    <button class="mini" id="play">暂停</button>
+    <button class="mini" id="prev">上一幕</button>
+    <button class="mini" id="next">下一幕</button>
+    <span class="hint">空格暂停 · ←→ 切幕</span>
+  </div>
+</div>
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1200,H=640;
+const C={a:'#4ea8ff',b:'#f7c948',c:'#5ee0a0',d:'#ff7d7d',e:'#b98bff',dim:'#8ea0c2',fg:'#e8eefc',line:'#22304d'};
+let scene=0,playing=true,t0=performance.now()/1000,frozen=0;
+
+function font(s,w){ctx.font=(w?w+' ':'')+s+'px "Noto Sans SC","PingFang SC",system-ui,sans-serif';}
+function text(s,x,y,size,color,align,weight){
+  font(size,weight||'');ctx.fillStyle=color||C.fg;ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,fill,stroke,r){
+  ctx.beginPath();ctx.roundRect(x,y,w,h,r===undefined?10:r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+const ease=p=>p<0.5?2*p*p:1-Math.pow(-2*p+2,2)/2;
+
+/* 数据 */
+const D=[
+  {N:512,  ours:0.03,  cb:0.03,  tfO:10.08, tfC:10.08},
+  {N:1024, ours:0.12,  cb:0.12,  tfO:18.54, tfC:17.77},
+  {N:2048, ours:0.77,  cb:0.66,  tfO:22.31, tfC:26.13},
+  {N:4096, ours:6.35,  cb:5.57,  tfO:21.63, tfC:24.67},
+  {N:8192, ours:46.25, cb:39.79, tfO:23.78, tfC:27.63}
+];
+
+/* 幕1：TFLOP/s 曲线 */
+function s1(p){
+  text('两条曲线：我们 vs cuBLAS（TFLOP/s）', 60,46,20,C.fg,'left','600');
+  text('同一张卡、same half in / float acc；越往右越考验复用能力',60,74,14,C.dim);
+
+  const X0=130, X1=1110, Y0=160, Y1=500;
+  const maxV=30;
+  const xOf=i=> X0 + (X1-X0)*(i/(D.length-1));
+  const yOf=v=> Y1 - (Y1-Y0)*(v/maxV);
+
+  // 网格
+  ctx.strokeStyle='rgba(255,255,255,.08)';ctx.lineWidth=1;
+  for(let v=0;v<=30;v+=10){
+    ctx.beginPath();ctx.moveTo(X0,yOf(v));ctx.lineTo(X1,yOf(v));ctx.stroke();
+    text(String(v), X0-12, yOf(v), 11, C.dim,'right');
+  }
+  text('TFLOP/s', X0-12, Y0-24, 11.5, C.dim,'right');
+  // 31 峰值线
+  ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(247,201,72,.45)';ctx.lineWidth=1.3;
+  ctx.beginPath();ctx.moveTo(X0,yOf(31));ctx.lineTo(X1,yOf(31));ctx.stroke();
+  ctx.setLineDash([]);
+  text('估算峰值 31', X1-6, yOf(31)-14, 11, C.b,'right');
+  // MMA 地板
+  ctx.setLineDash([6,6]);ctx.strokeStyle='rgba(94,224,160,.4)';
+  ctx.beginPath();ctx.moveTo(X0,yOf(30.6));ctx.lineTo(X1,yOf(30.6));ctx.stroke();
+  ctx.setLineDash([]);
+  text('实测地板 30.6', X1-6, yOf(30.6)+14, 11, C.c,'right');
+
+  const a=Math.min(1,p*2.2);
+  const draw=(key,color,label)=>{
+    ctx.strokeStyle=color;ctx.lineWidth=2.4;
+    ctx.beginPath();
+    D.forEach((d,i)=>{
+      const x=xOf(i), y=yOf(d[key]*Math.min(1,a));
+      i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+    });
+    ctx.stroke();
+    D.forEach((d,i)=>{
+      const x=xOf(i), y=yOf(d[key]*Math.min(1,a));
+      ctx.beginPath();ctx.arc(x,y,5,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+      if(a>0.9) text(d[key].toFixed(1), x, y-16, 11, color,'center');
+    });
+  };
+  draw('tfO', C.a);
+  draw('tfC', C.b);
+  // 图例
+  box(X0+30, Y0+20, 16, 16, C.a+'cc', null, 4); text('ours（4×2 / k16 / s3 / cp.async）', X0+54, Y0+28, 12.5, C.dim);
+  box(X0+330, Y0+20, 16, 16, C.b+'cc', null, 4); text('cuBLAS GemmEx', X0+354, Y0+28, 12.5, C.dim);
+
+  // x 轴
+  D.forEach((d,i)=> text('N='+d.N, xOf(i), Y1+24, 11.5, C.dim,'center'));
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    text('小 N（512/1024）我们打平甚至赢；N≥2048 之后被反超，越往大差距越稳定在 14% 上下。', X0, 566, 13.5, C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* 幕2：4096 那一场的账 */
+function s2(p){
+  text('N=4096 这一场：6.35 vs 5.57（同一轮、同一温度）', 60,46,20,C.fg,'left','600');
+  text('本轮我们的 6.35 对应的是"温度正常但没到最好状态"；历史最好 5.25 出现在更凉的时候',60,74,14,C.dim);
+
+  const base=470, maxV=7.2, X0=180, BW=150, GAP=110;
+  const yOf=v=>base-300*(v/maxV);
+  const t=Math.min(1,p*2.2);
+  const items=[
+    {n:'ours', v:6.35, r:'21.63 TFLOP/s', c:C.a},
+    {n:'cuBLAS', v:5.57, r:'24.67 TFLOP/s', c:C.b},
+    {n:'MMA 地板', v:4.50, r:'30.6 TFLOP/s', c:C.c}
+  ];
+  items.forEach((d,i)=>{
+    const x=X0+i*(BW+GAP), k=Math.min(1,Math.max(0,t*3-i));
+    const h=(base-yOf(d.v))*Math.min(1,k*1.1+0.02);
+    box(x,base-h,BW,h,d.c+'cc',d.c,8);
+    if(k>0.05){
+      text(d.v.toFixed(2), x+BW/2, base-h-16, 14, C.fg,'center','600');
+      text(d.r, x+BW/2, base-h-36, 11.5, C.dim,'center');
+    }
+    text(d.n, x+BW/2, base+20, 13, C.fg,'center');
+  });
+  // 差额标注
+  if(p>0.5){
+    ctx.globalAlpha=Math.min(1,(p-0.5)/0.3);
+    arrow(X0+BW+18, yOf(6.35)-60, X0+BW+GAP-18, yOf(5.57)-60, 'rgba(247,201,72,.9)', 2);
+    text('差 14%', X0+BW+50, yOf(6.35)-80, 12.5, C.b);
+    box(110, 520, 1010, 76, 'rgba(78,168,255,.08)','rgba(78,168,255,.35)',12);
+    text('cuBLAS 24.67 TFLOP/s ≈ 估算峰值的 80%；8192 时它是 27.6（89%），我们 23.8（77%）。', 136, 548, 13.5, C.fg);
+    text('也就是说：这张卡的"真上限"比我们摸到的 23.8 还高 15% —— 我们确实还没到顶。', 136, 574, 13.5, C.dim);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* 幕3：差距在哪 */
+function s3(p){
+  text('差在哪：不是算不对，是「同样一份数据用得更狠」', 60,46,20,C.fg,'left','600');
+  text('三条我们没做到位的（按可能性排序）',60,74,14,C.dim);
+
+  const items=[
+    ['更大的有效 tile','cuBLAS 在 8.9 上会走 256×128 级的分块 + swizzle，把每字节的乘加次数再抬一截','A'],
+    ['更细的 warp 形状与切分','它按 N 自动选 shape（和我们在第 19 章手扫的是同一件事，但它是查表 + 实测库）','B'],
+    ['更彻底的重叠','多 stage + 更早发 issue，把"等最后一笔"压到几乎为 0','C']
+  ];
+  const t=Math.min(1,p*2.2);
+  items.forEach((it,i)=>{
+    const y=130+i*130, k=Math.min(1,Math.max(0,t*3-i));
+    ctx.globalAlpha=0.2+0.8*k;
+    box(70,y,1060,112,'rgba(255,255,255,.035)',C.line,12);
+    box(96,y+24,34,34,'rgba(78,168,255,.18)',C.a,6);
+    text(it[2], 113, y+41, 15, C.a,'center','700');
+    text(it[0], 148, y+34, 15, C.fg,'left','600');
+    text(it[1], 148, y+72, 12.5, '#b9c6de');
+    ctx.globalAlpha=1;
+  });
+  if(p>0.6){
+    ctx.globalAlpha=Math.min(1,(p-0.6)/0.3);
+    box(70,530,1060,66,'rgba(185,139,255,.08)','rgba(185,139,255,.4)',12);
+    text('共同点：它们全都在"减少搬运字节 / 提高每字节乘加"，而不是"减少同步次数" —— 和第 21、22 章的结论完全对上。',96,564,13.5,C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+/* 幕4：成绩单 */
+function s4(p){
+  text('GPU 段成绩单（第 10–23 章，N=4096，half 输入 fp32 累加）', 60,46,20,C.fg,'left','600');
+  const rows=[
+    ['朴素三重循环','159.56 ms','1.0×','—'],
+    ['reg8（寄存器块）','26.18 ms','6.1×','指令'],
+    ['张量核 + cp.async','5.25–6.35 ms','25–30×','指令 + 延迟'],
+    ['cuBLAS 同场','5.57 ms','28.7×','—'],
+    ['MMA 纯算地板','4.50 ms','35.5×','—']
+  ];
+  const t=Math.min(1,p*2.2);
+  rows.forEach((r,i)=>{
+    const y=110+i*94, k=Math.min(1,Math.max(0,t*5-i));
+    ctx.globalAlpha=0.2+0.8*k;
+    const hl = i===2 || i===3;
+    box(70,y,1060,78, hl? 'rgba(247,201,72,.10)':'rgba(255,255,255,.03)', hl? 'rgba(247,201,72,.45)':C.line, 12);
+    text(r[0], 96, y+30, 14.5, C.fg,'left','600');
+    text(r[1], 96, y+56, 13, i===2?C.b:(i===3?C.b:C.dim));
+    text(r[2], 420, y+42, 22, i===4?C.c:(i===2||i===3?C.b:C.a),'left','700');
+    text('卡在哪：'+r[3], 700, y+42, 12.5, C.dim);
+    ctx.globalAlpha=1;
+  });
+  if(p>0.7){
+    ctx.globalAlpha=Math.min(1,(p-0.7)/0.25);
+    box(70,596,1060,34,'rgba(94,224,160,.10)','rgba(94,224,160,.4)',10);
+    text('结论：我们做到 cuBLAS 的 88%，做到纯 MMA 地板的 71% —— 手工 kernel 走到这里算合格，再往上就是"抄库"的活了。',96,613,13,C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+const scenes=[
+  {t:'1 · 曲线', draw:s1, cap:'<b>N 从 512 到 8192，两条 TFLOP/s 曲线。</b> 512/1024 我们打平甚至反超（10.08 vs 10.08、18.54 vs 17.77），N≥2048 被反超，8192 时 23.78 vs 27.63。差距不是随机的，是「复用能力」在大 N 上才显形。'},
+  {t:'2 · 4096 那一场', draw:s2, cap:'<b>同一轮里 6.35 vs 5.57，差 14%。</b> 要提醒的是：我们历史最好 5.25 出现在更凉的温度，本轮 6.35 属于"正常但非最好"；cuBLAS 在这张卡能摸到 27.6 TFLOP/s（估算峰值的 89%），说明真上限比我们高 15%，我们确实还没到顶。'},
+  {t:'3 · 差在哪', draw:s3, cap:'<b>三条没做到位的：更大的有效 tile + swizzle、按 N 自动选 shape、更彻底的重叠。</b> 三条的共同点都是"减少搬运字节 / 提高每字节乘加"，不是"减少同步次数" —— 正好和第 21、22 章的结论对上。'},
+  {t:'4 · 成绩单', draw:s4, cap:'<b>159.56 → 5.25–6.35，25–30×；cuBLAS 5.57；纯 MMA 地板 4.50。</b> 我们做到 cuBLAS 的 88%、地板的 71%。手工 kernel 走到这里算合格：再往上就是"按库的配方抄"——先把 256×128 分块 + swizzle 那一套实现出来，才有资格谈追平。'}
+];
+
+const tabs=document.getElementById('tabs'), capEl=document.getElementById('cap');
+scenes.forEach((s,i)=>{
+  const b=document.createElement('button');
+  b.className='tab'+(i===0?' on':'');b.textContent=s.t;
+  b.onclick=()=>go(i,false);tabs.appendChild(b);
+});
+function go(n,freeze){
+  scene=(n+scenes.length)%scenes.length;t0=performance.now()/1000;
+  if(freeze){playing=false;frozen=30;}
+  [...tabs.children].forEach((b,i)=>b.classList.toggle('on',i===scene));
+  capEl.innerHTML=scenes[scene].cap;
+  document.getElementById('play').textContent=playing?'暂停':'播放';
+}
+document.getElementById('prev').onclick=()=>go(scene-1,false);
+document.getElementById('next').onclick=()=>go(scene+1,false);
+document.getElementById('play').onclick=()=>{
+  playing=!playing;if(playing)t0=performance.now()/1000;
+  document.getElementById('play').textContent=playing?'暂停':'播放';
+};
+window.addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();document.getElementById('play').click();}
+  if(e.code==='ArrowRight')go(scene+1,false);
+  if(e.code==='ArrowLeft')go(scene-1,false);
+});
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.03)';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=60){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=60){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  const t=playing?(performance.now()/1000-t0):frozen;
+  const p=Math.min(1,(t%14)/11);
+  scenes[scene].draw(p,t);
+  requestAnimationFrame(loop);
+}
+go(0,false);
+loop();
+window.__go=go;
+window.__freeze=()=>{playing=false;frozen=30;};
+</script>
+</body>
+</html>
