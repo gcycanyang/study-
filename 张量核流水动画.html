@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>张量核流水动画 · 预取与 warp 数，谁在替谁等</title>
+<style>
+  :root{ --bg:#080c10; --panel:#0f151b; --line:#1d2833; --t1:#e6edf3; --t2:#8b9aa7; --cy:#35d6e6; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--t1);
+        font-family:-apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+  .wrap{ max-width:1080px; margin:0 auto; padding:18px 20px 40px; }
+  .hdr{ display:flex; align-items:baseline; gap:12px; margin-bottom:10px; }
+  .hdr h1{ font-size:17px; margin:0; font-weight:600; }
+  .hdr span{ font-size:12px; color:var(--t2); }
+  .tabs{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+  .tabs button{ background:var(--panel); color:var(--t2); border:1px solid var(--line);
+        border-radius:7px; padding:5px 11px; font-size:12px; cursor:pointer; }
+  .tabs button.on{ color:#04141a; background:var(--cy); border-color:var(--cy); font-weight:600; }
+  .stage{ position:relative; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#0a1015; }
+  canvas{ display:block; width:100%; height:auto; }
+  .bar{ display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .bar button{ width:34px; height:26px; border-radius:6px; background:var(--panel);
+        color:var(--t2); border:1px solid var(--line); cursor:pointer; font-size:13px; }
+  .bar .prog{ flex:1; height:5px; background:#16202a; border-radius:3px; overflow:hidden; }
+  .bar .prog i{ display:block; height:100%; background:var(--cy); width:0; }
+  .bar em{ font-style:normal; font-size:12px; color:var(--t2); }
+  .ctrl{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:12px 16px; display:none; }
+  .ctrl .row{ display:flex; align-items:center; gap:12px; margin:8px 0; }
+  .ctrl .row label{ width:230px; font-size:13px; color:var(--t2); }
+  .ctrl .row input[type=range]{ flex:1; accent-color:var(--cy); }
+  .ctrl .row b{ width:110px; text-align:right; font-size:13px; color:var(--cy); font-variant-numeric:tabular-nums; }
+  .notes{ margin-top:12px; background:var(--panel); border:1px solid var(--line);
+        border-radius:10px; padding:14px 18px; font-size:13.5px; line-height:1.85; color:var(--t2); }
+  .notes h3{ margin:0 0 6px; font-size:13px; color:var(--cy); font-weight:600; }
+  .notes p{ margin:0; }
+  .hint{ margin-top:8px; font-size:11.5px; color:#5d6b77; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr"><h1>张量核的流水：一停一走 → 预取 → 更多 warp</h1><span>第 17 章 · 把 ldmatrix 和 LDG 藏进 mma 的时间里</span></div>
+
+  <div class="tabs">
+    <button id="b0" class="on">1. 现在：一停一走</button>
+    <button id="b1">2. 预取：三件事同时干</button>
+    <button id="b2">3. 8 warp 和 16 warp</button>
+    <button id="b3">4. 沙盘：谁藏得住</button>
+  </div>
+
+  <div class="stage"><canvas id="cv"></canvas></div>
+
+  <div class="bar">
+    <button id="prev">◀</button>
+    <button id="play">❚❚</button>
+    <button id="next">▶</button>
+    <div class="prog"><i id="prog"></i></div>
+    <em id="cnt">1 / 4</em>
+  </div>
+
+  <div class="ctrl" id="ctrl">
+    <div class="row">
+      <label>一个 SM 里同时住几个 warp</label>
+      <input id="sW" type="range" min="4" max="32" step="4" value="8">
+      <b id="vW">8 warp</b>
+    </div>
+    <div class="row">
+      <label>一次显存往返 = 多少次 mma 的时间</label>
+      <input id="sL" type="range" min="2" max="20" step="1" value="8">
+      <b id="vL">8 ×</b>
+    </div>
+    <div class="hint">延迟（往返时间）÷ 一个 warp 一次 mma 的时间 = 至少需要几个 warp 才能把它盖住。这个除法就是利特尔法则。</div>
+  </div>
+
+  <div class="notes">
+    <h3 id="nt">加载中…</h3>
+    <p id="np"></p>
+  </div>
+  <div class="hint">空格 = 下一幕　◀ ▶ 切幕　第 4 幕可拖滑杆</div>
+</div>
+
+<script>
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var W_ = 1000, H = 540;
+function fit(){
+  var dpr = window.devicePixelRatio || 1;
+  cv.width = W_ * dpr; cv.height = H * dpr;
+  cv.style.aspectRatio = W_ + '/' + H;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fit();
+
+var T1='#e6edf3', T2='#8b9aa7', T3='#5d6b77', CY='#35d6e6', RD='#ff6b6b',
+    GR='#48d597', BL='#4a9eff', YL='#e8c46a', LINE='#1d2833';
+function txt(s,x,y,o){
+  o = o||{};
+  ctx.font = (o.weight||'400') + ' ' + (o.size||13) + 'px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif';
+  ctx.fillStyle = o.color||T1; ctx.textAlign = o.align||'left'; ctx.textBaseline = o.base||'middle';
+  ctx.fillText(s,x,y);
+}
+function box(x,y,w,h,o){
+  o = o||{}; var r = o.r===undefined?4:o.r;
+  if (w <= 0 || h <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+  if(o.fill){ ctx.fillStyle = o.fill; ctx.fill(); }
+  if(o.stroke){ ctx.strokeStyle = o.stroke; ctx.lineWidth = o.lw||1; ctx.stroke(); }
+}
+function line(x1,y1,x2,y2,c,w,dash){
+  ctx.beginPath(); ctx.setLineDash(dash||[]); ctx.strokeStyle=c; ctx.lineWidth=w||1;
+  ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); ctx.setLineDash([]);
+}
+var clamp = function(v,a,b){ return Math.min(b, Math.max(a, v)); };
+
+/* 时间轴：x0=150, 宽 760；total 单位 = 一格 */
+var AX0 = 150, AXW = 760;
+function XU(t, total){ return AX0 + AXW * (t / total); }
+
+function rows(total, list, now){
+  for (var i = 0; i < list.length; i++){
+    var r = list[i];
+    txt(r.name, AX0 - 12, r.y + r.h/2, {size:11.5, color:T2, align:'right'});
+    box(AX0, r.y, AXW, r.h, {fill:'rgba(255,255,255,.02)', stroke:LINE, r:3});
+    for (var s = 0; s < r.segs.length; s++){
+      var g = r.segs[s];
+      if (g.a >= now) continue;
+      var x1 = XU(g.a, total), x2 = XU(Math.min(g.b, now), total);
+      var c = g.c || CY;
+      box(x1, r.y, x2 - x1, r.h, {fill: g.f || 'rgba(53,214,230,.18)', stroke: c, lw:1, r:3});
+      if (g.l && x2 - x1 > 60) txt(g.l, (x1+x2)/2, r.y + r.h/2, {size:10.5, color:T1, align:'center'});
+    }
+  }
+  var cx = XU(now, total);
+  line(cx, 130, cx, 470, 'rgba(255,255,255,.22)', 1);
+}
+
+/* 幕 1：单缓冲一停一走（示意：假设 搬运 ≈ 计算，即 r ≈ 1） */
+function s1(p){
+  txt('① 现在：搬完才能算，算完才能搬', 60, 54, {size:20, weight:'600'});
+  txt('一个 k 面板：LDG（显存→寄存器）→ STS（寄存器→共享内存）→ barrier → ldmatrix + mma', 60, 86, {size:12, color:T2});
+  txt('下面按"搬运 ≈ 计算"作图（r≈1），真实比例取决于字节 ÷ 带宽 和 乘加 ÷ 张量核吞吐', 60, 108, {size:11, color:T3});
+
+  var total = 848, now = total * clamp(p * 1.05, 0, 1);
+  var list = [
+    {name:'显存往返 LDG', y:150, h:26, segs:[]},
+    {name:'写共享内存 STS', y:190, h:26, segs:[]},
+    {name:'ldmatrix + mma', y:230, h:26, segs:[]},
+    {name:'空转（等）', y:270, h:26, segs:[]}
+  ];
+  for (var k = 0; k < 4; k++){
+    var b = k * 210;
+    list[0].segs.push({a:b, b:b+100, c:YL, f:'rgba(232,196,106,.2)', l:'LDG 100'});
+    list[1].segs.push({a:b+100, b:b+106, c:CY, f:'rgba(53,214,230,.2)'});
+    list[2].segs.push({a:b+106, b:b+206, c:GR, f:'rgba(72,213,151,.22)', l:'mma 100'});
+    list[3].segs.push({a:b, b:b+100, c:'#243240', f:'rgba(36,50,64,.7)', l:'算力在等数据'});
+  }
+  rows(total, list, now);
+
+  txt('一个面板 210 个单位，其中 100 在等；要搬 32 个面板，就是 32 × 210', 60, 350, {size:13, color:T1});
+  txt('mma 的一半时间被 LDG 的等待吃掉 —— 而且这块时间花的是"整卡都在等"，不是某一个 warp', 60, 378, {size:12.5, color:T2});
+  if (p > 0.8){
+    txt('注意第三行和第四行的关系：上面绿条算完，下面才轮到 LDG 开路；两条永远对不齐', 60, 430, {size:12.5, color:YL});
+  }
+}
+
+/* 幕 2：预取 + 双 bank */
+function s2(p){
+  txt('② 预取 + 双 bank：LDG 藏进 mma 里', 60, 54, {size:20, weight:'600'});
+  txt('算第 kb 块时，先把第 kb+1 块的 LDG 发出去；数据先落在寄存器，等这一块算完再 STS 进另一个 bank', 60, 86, {size:12, color:T2});
+
+  var total = 430, now = total * clamp(p * 1.05, 0, 1);
+  var list = [
+    {name:'显存往返 LDG', y:150, h:26, segs:[]},
+    {name:'STS 另一个 bank', y:190, h:26, segs:[]},
+    {name:'ldmatrix + mma', y:230, h:26, segs:[]},
+    {name:'空转', y:270, h:26, segs:[]}
+  ];
+  for (var k = 0; k < 4; k++){
+    var b = k * 106;
+    list[2].segs.push({a:b, b:b+100, c:GR, f:'rgba(72,213,151,.22)', l:'mma 100'});
+    list[0].segs.push({a:b, b:b+100, c:YL, f:'rgba(232,196,106,.18)', l:'下一块的 LDG 同时在跑'});
+    list[1].segs.push({a:b+100, b:b+106, c:CY, f:'rgba(53,214,230,.22)'});
+  }
+  rows(total, list, now);
+
+  txt('节奏从 210 → 106：LDG 的 100 整块塞进 mma 的 100 里，只剩 6 格 STS 露在外面', 60, 350, {size:13, color:T1});
+  txt('上限在哪：如果 LDG 比 mma 长（比如字节没减、计算变快），露出头的那截仍然算钱 —— 预取只能藏"较短的那一边"', 60, 378, {size:12.5, color:T2});
+  if (p > 0.72){
+    txt('这就是第 15 章公式在张量核上的翻版：加速比 = (1+r)/max(1,r)，r = 搬运 ÷ 计算', 60, 420, {size:12.5, color:YL});
+    txt('r 由你决定：字节 ÷ 带宽 对 乘加 ÷ 张量核吞吐。换 fp16 就是把 r 压到 0.5 的做法', 60, 448, {size:12, color:T2});
+  }
+}
+
+/* 幕 3：8 warp vs 16 warp */
+function s3(p){
+  txt('③ 同一个 SM，8 个 warp 和 16 个 warp', 60, 54, {size:20, weight:'600'});
+  txt('warp 越多，越有可能在别人等 ldmatrix 时轮到自己算 —— 这就是占用率真正的作用', 60, 86, {size:12, color:T2});
+
+  var col = 8, cw = 34, chh = 24, gap = 6;
+  var gx = 150, gy = 140;
+  txt('8 warp（1 个 block，16.7%）', gx, gy - 18, {size:12.5, color:RD});
+  var lit8 = Math.floor(p * 8 * 2.2);
+  for (var i = 0; i < 16; i++){
+    var r = Math.floor(i / col), c2 = i % col;
+    var on = i < 8 && i <= lit8;
+    box(gx + c2*(cw+gap), gy + r*(chh+gap), cw, chh,
+        {fill: on ? 'rgba(255,107,107,.22)' : 'rgba(255,255,255,.03)', stroke: on ? RD : LINE, r:3});
+    if (on) txt('w' + i, gx + c2*(cw+gap) + cw/2, gy + r*(chh+gap) + chh/2, {size:10, color:T1, align:'center'});
+  }
+  txt('空着的 8 个格子 = 没人替它等', gx, gy + 2*(chh+gap) + 16, {size:11, color:T3});
+
+  var gx2 = 560;
+  txt('16 warp（1 个 block，33%）', gx2, gy - 18, {size:12.5, color:GR});
+  var lit16 = Math.floor(p * 16 * 2.2);
+  for (var j = 0; j < 16; j++){
+    var r2 = Math.floor(j / col), c3 = j % col;
+    var on2 = j <= lit16;
+    box(gx2 + c3*(cw+gap), gy + r2*(chh+gap), cw, chh,
+        {fill: on2 ? 'rgba(72,213,151,.2)' : 'rgba(255,255,255,.03)', stroke: on2 ? GR : LINE, r:3});
+    if (on2) txt('w' + j, gx2 + c3*(cw+gap) + cw/2, gy + r2*(chh+gap) + chh/2, {size:10, color:T1, align:'center'});
+  }
+  txt('格子填满的代价：每线程寄存器必须 ≤ 65536/512 = 128', gx2, gy + 2*(chh+gap) + 16, {size:11, color:T3});
+
+  txt('16 warp 这一版：warp 分块从 32×64 缩到 32×32，累加器从 8 个片段降到 4 个（64 → 32 个寄存器）', 60, 320, {size:12.5, color:T1});
+  txt('这不是"白捡"：每线程干的活少了一半，可同时有 2 倍的人手去填 ldmatrix 的洞', 60, 350, {size:12.5, color:T2});
+  if (p > 0.8){
+    txt('利特尔法则：需要的 warp ≈ 往返还时间 ÷ 一个 warp 一次 mma 的时间（第 12 章的老公式）', 60, 420, {size:12.5, color:YL});
+  }
+}
+
+/* 幕 4：沙盘 */
+function s4(p){
+  txt('④ 沙盘：多少 warp 才藏得住延迟', 60, 54, {size:20, weight:'600'});
+  txt('拖两个数，看"需要的 warp"和"你现在有的 warp"谁大', 60, 86, {size:12, color:T2});
+
+  var W = +document.getElementById('sW').value;
+  var L = +document.getElementById('sL').value;
+  var need = L;      /* 一个 warp 一次 mma = 1 单位，延迟 = L 单位 → 需要 L 个 warp */
+
+  var base = 400, scale = 18;
+  var bars = [
+    {n:'需要 warp（= 延迟 ÷ 单次计算）', v:need, c:YL},
+    {n:'现在有 warp', v:W, c:W >= need ? GR : RD}
+  ];
+  var bwd = 200, gp = 110, x0 = 200;
+  for (var i = 0; i < 2; i++){
+    var hh = Math.min(bars[i].v, 20) * scale;
+    var x = x0 + i*(bwd+gp);
+    box(x, base - hh, bwd, hh, {fill:'rgba(255,255,255,.05)', stroke:bars[i].c, lw:1.6, r:6});
+    txt(bars[i].v + ' 个', x + bwd/2, base - hh - 18, {size:13, color:bars[i].c, align:'center', weight:'600'});
+    txt(bars[i].n, x + bwd/2, base + 20, {size:11.5, color:T2, align:'center'});
+  }
+  line(180, base, 830, base, LINE, 1);
+
+  var ok = W >= need;
+  txt(ok ? '够了：延迟被盖住，时间接近「mvma 吞吐」的极限' : '不够：每个 warp 都在自己的洞前排队，时间由延迟 × 面板数决定',
+      60, 470, {size:14, color: ok ? GR : RD, weight:'600'});
+  txt('本机上限：1536 线程/SM = 48 warp；但寄存器一紧张，先掉的是 warp 数（第 15 章那个 168 regs 就是例子）',
+      60, 500, {size:11.5, color:T2});
+}
+
+/* ============ 主循环 ============ */
+var scenes = [
+  { dur: 7, nt: '一停一走：等占了大半', np: '单缓冲的节奏是串行的：LDG 100、STS 6、mma 100（按 r≈1 示意），一个面板 210 个单位里 100 在等显存。为什么必须等：STS 要把 LDG 的结果写进共享内存，写之前数据没到，谁也动不了；再加上每次换 bank 都要 __syncthreads，全 block 一起停。' },
+  { dur: 7, nt: '预取：把 LDG 提前发出去', np: '算第 kb 块时，先把第 kb+1 块的 LDG 发出去，结果暂存在寄存器里；等这一块 mma 做完，再 STS 进另一个 bank。这样 LDG 的等待躲进了 mma 的时间里。注意它只能藏住较短的那一边：搬运 110 > 计算 100 时，还是有 10 个单位的头露在外面。' },
+  { dur: 7, nt: '16 warp：人多，洞就填得上', np: '一个 warp 等 ldmatrix 的时候，调度器可以切到别的 warp 去算。所以 warp 越多，越不容易撞在同一个洞上。代价：512 个线程意味着每线程寄存器必须 ≤ 128，累加器要从 8 个片段缩到 4 个（warp 分块 32×64 → 32×32）。这就是"用并行度换单线程工作量"。' },
+  { dur: 8, nt: '沙盘：利特尔法则', np: '需要的 warp ≈ 延迟 ÷ 一个 warp 一次计算的时间。延迟 8 个单位、一次 mma 1 个单位时，至少要 8 个 warp 才盖得住；你要是只有 4 个，时间就被延迟按住。本机 48 warp 是天花板，但寄存器、共享内存会先把你压下来。' }
+];
+
+var idx = 0, t0 = 0, playing = true;
+var tabs = [document.getElementById('b0'), document.getElementById('b1'),
+            document.getElementById('b2'), document.getElementById('b3')];
+var ctrl = document.getElementById('ctrl');
+var nt = document.getElementById('nt'), npEl = document.getElementById('np');
+var progI = document.querySelector('.prog i');
+var cnt = document.getElementById('cnt');
+
+function go(i, stop){
+  idx = ((i % scenes.length) + scenes.length) % scenes.length;
+  t0 = performance.now();
+  if (stop){ playing = false; }
+  for (var q = 0; q < tabs.length; q++) tabs[q].className = q === idx ? 'on' : '';
+  ctrl.style.display = idx === 3 ? 'block' : 'none';
+  nt.textContent = scenes[idx].nt;
+  npEl.textContent = scenes[idx].np;
+  cnt.textContent = (idx+1) + ' / ' + scenes.length;
+  draw(0);
+}
+
+function draw(t){
+  ctx.clearRect(0, 0, W_, H);
+  if (idx === 0) s1(t);
+  else if (idx === 1) s2(t);
+  else if (idx === 2) s3(t);
+  else s4(t);
+}
+
+function loop(now){
+  if (!t0) t0 = now;
+  var p = ((now - t0) / 1000) / scenes[idx].dur;
+  p = p > 1 ? 1 : p;
+  draw(p);
+  progI.style.width = (p*100) + '%';
+  requestAnimationFrame(loop);
+}
+
+document.getElementById('prev').onclick = function(){ go(idx-1); };
+document.getElementById('next').onclick = function(){ go(idx+1); };
+document.getElementById('play').onclick = function(){
+  playing = !playing;
+  this.textContent = playing ? '❚❚' : '▶';
+};
+document.getElementById('sW').oninput = function(){
+  document.getElementById('vW').textContent = this.value + ' warp';
+  draw(1);
+};
+document.getElementById('sL').oninput = function(){
+  document.getElementById('vL').textContent = this.value + ' ×';
+  draw(1);
+};
+
+window.addEventListener('keydown', function(e){
+  if (e.key === ' '){ e.preventDefault(); go(idx+1); }
+  if (e.key === 'ArrowRight') go(idx+1);
+  if (e.key === 'ArrowLeft') go(idx-1);
+});
+
+go(0);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

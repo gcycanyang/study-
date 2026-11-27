@@ -45,3 +45,4 @@ add_executable(gpu_matmul_db gpu_matmul_db.cu)
 
 
 add_executable(gpu_matmul_wmma gpu_matmul_wmma.cu)
+add_executable(gpu_matmul_wmma_db gpu_matmul_wmma_db.cu)
