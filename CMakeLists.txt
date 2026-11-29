@@ -54,3 +54,5 @@ add_executable(gpu_matmul_cublas gpu_matmul_cublas.cu)
 target_link_libraries(gpu_matmul_cublas PRIVATE "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/lib/x64/cublas.lib")
 
 add_executable(gpu_matmul_256x128 gpu_matmul_256x128.cu)
+
+add_executable(gpu_matmul_cycles gpu_matmul_cycles.cu)

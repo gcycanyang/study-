@@ -9,6 +9,7 @@
 //   [OCC]   occupancy   -- blocks per SM, which caps the warps that hide that latency
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -221,7 +222,7 @@ void check(const char* tag, __half* dAh, __half* dBh, float* dC, float* hC,
     printf("  CHECK %-20s maxdiff/ref = %.5f  (%s)\n", tag, e, e < 1e-3 ? "OK" : "WRONG");
 }
 
-int main(){
+int main(int argc, char** argv){
     cudaDeviceProp p; chk(cudaGetDeviceProperties(&p, 0), "prop");
     printf("device: %s  SM=%d\n", p.name, p.multiProcessorCount);
     printf("ch24: block tile 128x128 -> 256x128, traffic 2.15 GB -> 1.61 GB\n\n");
@@ -241,6 +242,18 @@ int main(){
     f2h<<<1024, 256>>>(dA, dAh, tot); f2h<<<1024, 256>>>(dB, dBh, tot);
     chk(cudaDeviceSynchronize(), "conv");
     float* hC = (float*)malloc(bytesF);
+
+    // ch25 profiler mode: exactly one launch per config, nothing else, so
+    // ncu sees two clean kernels and no warm-up noise.
+    if (argc > 1 && strcmp(argv[1], "prof") == 0){
+        printf("prof mode: 1 launch per config, N=%d\n", N);
+        k<128,128,4,4,16,3,0,16><<<dim3(N/128, N/128), dim3(512)>>>(dAh, dBh, dC, N);
+        k<256, 64,4,2,16,4,0,16><<<dim3(N/64,  N/256), dim3(256)>>>(dAh, dBh, dC, N);
+        chk(cudaDeviceSynchronize(), "prof");
+        cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dAh); cudaFree(dBh);
+        free(hA); free(hB); free(hC);
+        return 0;
+    }
 
     // reference points from previous chapters, measured on this machine
     LINE("ch19 best 128x128", 128, 128, 4, 2, 16, 3, 0, 16);

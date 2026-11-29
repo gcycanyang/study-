@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 25 章 · clock64 打点：不用 profiler 找瓶颈</title>
+<style>
+  :root{--bg:#0b1020;--panel:#141b2f;--line:#233049;--fg:#e8eefc;--dim:#8ea0c2;
+        --wait:#ff7d7d;--lds:#b98bff;--mma:#4ea8ff;--bar:#5ee0a0;}
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1100px 700px at 15% -10%,#1a2444 0%,var(--bg) 60%);
+       color:var(--fg);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;}
+  .wrap{max-width:1220px;margin:0 auto;padding:22px 20px 34px}
+  h1{font-size:20px;margin:0 0 6px}
+  .sub{color:var(--dim);font-size:13px;margin:0 0 14px;line-height:1.7}
+  .tabs{position:sticky;top:0;z-index:10;display:flex;gap:8px;padding:10px 0 12px;
+        background:linear-gradient(var(--bg) 70%,rgba(11,16,32,0));flex-wrap:wrap}
+  .tab{border:1px solid var(--line);background:#111a2c;color:var(--dim);border-radius:10px;
+       padding:7px 13px;font-size:12.5px;cursor:pointer;font-family:inherit}
+  .tab:hover{border-color:#3a4c72;color:var(--fg)}
+  .tab.on{background:#1d2c4a;border-color:var(--mma);color:#fff}
+  canvas{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:16px;
+         background:var(--panel)}
+  .cap{color:var(--dim);font-size:12.5px;line-height:1.85;margin:12px 0 0}
+  .cap b{color:var(--fg)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>第 25 章 · 往核函数里插 clock64，找出真正吃时间的那个桶</h1>
+  <p class="sub">Nsight Compute 2024.1 对着驱动 591.59 直接崩（0xE06D7363），于是不用它——SM 里有周期计数器，读一下就知道每段花了多久。</p>
+
+  <div class="tabs">
+    <button class="tab on" data-i="0">1 · 怎么插</button>
+    <button class="tab" data-i="1">2 · 四个桶的占比</button>
+    <button class="tab" data-i="2">3 · 观察者效应</button>
+  </div>
+
+  <canvas id="cv" width="1160" height="600"></canvas>
+  <p class="cap"><b>读法</b>：第一幕看"打点插在哪"，第二幕看"谁占大头"，第三幕看"为什么绝对时间不能信"。</p>
+</div>
+
+<script>
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1160,H=600;
+const C={wait:'#ff7d7d',lds:'#b98bff',mma:'#4ea8ff',bar:'#5ee0a0',
+         fg:'#e8eefc',dim:'#8ea0c2',line:'#233049',w:'#f7c948'};
+function font(s,w){ctx.font=(w?w+' ':'')+s+'px "Noto Sans SC","PingFang SC",system-ui,sans-serif';}
+function T(s,x,y,size,color,align,weight){
+  font(size,weight||'');ctx.fillStyle=color||C.fg;ctx.textAlign=align||'left';
+  ctx.textBaseline='middle';ctx.fillText(s,x,y);
+}
+function R(x,y,w,h,fill,stroke,r){
+  if(w<=0)return;
+  ctx.beginPath();ctx.roundRect(x,y,Math.max(1,w),h,r===undefined?6:r);
+  if(fill){ctx.fillStyle=fill;ctx.fill();}
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}
+}
+function L(x1,y1,x2,y2,color,w,dash){
+  ctx.save();ctx.strokeStyle=color;ctx.lineWidth=w||1.2;
+  if(dash){ctx.setLineDash(dash);}
+  ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();ctx.restore();
+}
+const cl=(v,a,b)=>Math.max(a,Math.min(b,v));
+const ease=t=>1-Math.pow(1-cl(t,0,1),3);
+
+// ---------- scene 1: 打点位置
+function s1(p){
+  T('第 1 幕 · 一拍（一个 K 步）里读 5 次 clock64', 40, 42, 18, C.fg,'left','600');
+  T('两次读数之间的差值，就是这一段的真实周期数。四个桶加起来覆盖整段的 88%–98%。', 40, 70, 12.5, C.dim);
+
+  const x0=90, y=200, total=980;
+  // phase widths (illustrative, from 256x64 measurements)
+  const parts=[
+    {w:0.038, c:C.wait, name:'wait', sub:'等数据+栅栏'},
+    {w:0.100, c:C.lds,  name:'ldmatrix', sub:'搬进寄存器'},
+    {w:0.620, c:C.mma,  name:'mma', sub:'真正算'},
+    {w:0.242, c:C.bar,  name:'barrier+issue', sub:'栅栏 + 发下一块'}
+  ];
+  let acc=0;
+  parts.forEach((pt,i)=>{
+    const a=ease((p-i*0.12)*2); if(a<=0) return;
+    const x=x0+total*acc, w=total*pt.w*a;
+    R(x, y, w-2, 64, pt.c+'d0', pt.c, 6);
+    if(w>90) T(pt.name, x+10, y+24, 12.5, '#08101f','left','700');
+    if(w>90) T(pt.sub, x+10, y+44, 10.5, '#0b1020');
+    acc+=pt.w;
+  });
+
+  // clock ticks
+  const ticks=[0, 0.038, 0.138, 0.758, 1.0];
+  ticks.forEach((tx,i)=>{
+    const a=ease((p-0.3-i*0.06)*3); if(a<=0) return;
+    const x=x0+total*tx;
+    L(x, y-46, x, y+80, C.fg+'66', 1, [4,4]);
+    T('clock64()', x, y-58-(i%2?18:0), 10.5, C.fg, 'center');
+    T('t'+i, x, y+94, 11, C.w, 'center','600');
+  });
+
+  // formula
+  if(p>0.5){
+    ctx.globalAlpha=cl((p-0.5)/0.2,0,1);
+    T('cWait = t1-t0    cLdsm = t3-t2    cMma = t4-t3    cTail = t6-t5', 90, 360, 12.5, C.fg);
+    T('每个块的 tid==0 把这四个数 atomicAdd 到全局数组，跑完拷回主机', 90, 388, 12, C.dim);
+    ctx.globalAlpha=1;
+  }
+  if(p>0.7){
+    ctx.globalAlpha=cl((p-0.7)/0.2,0,1);
+    T('为什么不用 Nsight Compute：2024.1 对上 591.59 驱动，任何采集都崩 0xE06D7363，', 40, 452, 12, C.dim);
+    T('换参数没用 —— 版本对不上就是跑不了。工具坏了就换手段，别修工具。', 40, 476, 12, C.dim);
+    ctx.globalAlpha=1;
+  }
+}
+
+// ---------- scene 2: 三个配置的占比
+function s2(p){
+  T('第 2 幕 · 三个配置，四个桶的占比', 40, 42, 18, C.fg,'left','600');
+  T('横条是 100% 分解，右侧括号标出真实时间。先看谁最长，再看它意味着什么。', 40, 70, 12.5, C.dim);
+
+  const rows=[
+    {t:'128×128 4×4 s3', ms:'5.67 ms', v:[3.2,21.2,54.3,21.3]},
+    {t:'256×128 4×4 s3', ms:'7.58 ms', v:[2.3,19.4,62.7,15.6]},
+    {t:'256× 64 4×2 s4', ms:'4.78 ms', v:[3.8,10.0,62.0,24.2]}
+  ];
+  const cols=[C.wait,C.lds,C.mma,C.bar];
+  const x0=250, total=700;
+  rows.forEach((r,i)=>{
+    const a=ease((p-0.1-i*0.14)*1.8); if(a<=0) return;
+    const y=140+i*92;
+    T(r.t, 40, y+2, 12.5, C.fg,'left','600');
+    T(r.ms, 40, y+26, 11.5, C.dim);
+    let acc=0;
+    r.v.forEach((v,j)=>{
+      const x=x0+total*acc/100, w=total*(v/100)*a;
+      R(x, y-14, w-2, 44, cols[j]+'d0', cols[j], 5);
+      if(w>54) T(v.toFixed(1)+'%', x+w/2, y+8, 11.5, '#08101f','center','700');
+      acc+=v;
+    });
+  });
+
+  // legend
+  const lg=[['wait 等数据',C.wait],['ldmatrix',C.lds],['mma',C.mma],['barrier+issue',C.bar]];
+  lg.forEach(([n,c],i)=>{
+    const x=250+i*180;
+    R(x, 442, 12, 12, c, null, 3);
+    T(n, x+20, 448, 11.5, C.dim);
+  });
+
+  if(p>0.72){
+    ctx.globalAlpha=cl((p-0.72)/0.2,0,1);
+    R(40, 484, 1080, 76, 'rgba(255,125,125,.08)', C.wait+'55', 10);
+    T('wait 只有 2.3%–3.8% —— cp.async 的流水早就把数据喂满了', 60, 508, 13.5, C.wait,'left','600');
+    T('所以 ch21 加深流水无效、ch22 改 KSTEP 只值 2–3%，都是同一个原因：你等的根本不是数据。', 60, 536, 12, C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+// ---------- scene 3: 观察者效应
+function s3(p){
+  T('第 3 幕 · 打点本身会改变性能', 40, 42, 18, C.fg,'left','600');
+  T('同一份代码，不打点 5.67 ms，插了 5 次 clock64 变成 8.65 ms —— 慢了 53%。', 40, 70, 12.5, C.dim);
+
+  const bars=[
+    {t:'不打点（真实）', v:5.67, c:C.bar},
+    {t:'插了 clock64（被打点）', v:8.65, c:C.wait}
+  ];
+  const x0=280, total=560, vmax=10;
+  bars.forEach((b,i)=>{
+    const a=ease((p-0.1-i*0.16)*1.8); if(a<=0) return;
+    const y=150+i*110;
+    T(b.t, 40, y, 12.5, C.fg,'left','600');
+    const w=total*(b.v/vmax)*a;
+    R(x0, y-22, w, 44, b.c+'cc', b.c, 6);
+    T(b.v.toFixed(2)+' ms', x0+w+12, y, 13, b.c,'left','700');
+  });
+
+  // why
+  if(p>0.5){
+    ctx.globalAlpha=cl((p-0.5)/0.2,0,1);
+    T('原因：clock64() 是一次依赖读，会切断循环体内的指令重排与软件流水，', 40, 400, 12.5, C.fg);
+    T('本来能重叠的 ldsm 与 mma 被迫串起来执行。', 40, 424, 12.5, C.fg);
+    ctx.globalAlpha=1;
+  }
+
+  if(p>0.68){
+    ctx.globalAlpha=cl((p-0.68)/0.2,0,1);
+    R(40, 456, 1080, 104, 'rgba(247,201,72,.07)', C.w+'55', 10);
+    T('规矩（写进判据表）', 60, 480, 13, C.w,'left','600');
+    T('· 打点只读"比例"，谁占大头 —— 这是可信的', 60, 508, 12, C.fg);
+    T('· 绝对时间作废，跨配置比较单块周期也不可靠（打点对 2 块并行的伤害更大）', 60, 532, 12, C.fg);
+    ctx.globalAlpha=1;
+  }
+}
+
+// ---------- driver
+const scenes=[s1,s2,s3];
+let idx=0, tStart=performance.now()/1000, frozen=null;
+function go(i){
+  idx=i; tStart=performance.now()/1000;
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('on', +b.dataset.i===i));
+}
+document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>go(+b.dataset.i)));
+
+function frame(){
+  const t=frozen!==null?frozen:(performance.now()/1000-tStart);
+  if(frozen===null && t>12 && idx<scenes.length-1) go(idx+1);
+  const p=cl(t/5.5,0,1);
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.022)';ctx.lineWidth=1;
+  for(let x=0;x<W;x+=52){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=52){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  scenes[idx](p);
+  for(let i=0;i<scenes.length;i++){
+    ctx.beginPath();ctx.arc(560+i*18, 582, 4, 0, 7);
+    ctx.fillStyle = i===idx?C.fg:'rgba(255,255,255,.18)';ctx.fill();
+  }
+  requestAnimationFrame(frame);
+}
+window.__go=go; window.__freeze=v=>{frozen=v;};
+frame();
+</script>
+</body>
+</html>
